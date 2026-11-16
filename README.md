@@ -137,6 +137,7 @@ Reminder wording determines whether a notification is independent or event-linke
 - `remind me tmr at around 12pm to collect shopee parcel at j9` schedules an independent reminder for tomorrow at noon in the home timezone. `set a reminder tmr at 12pm to ...` works too. Past reminder times are rejected; send a future date and time.
 
 - `remind me to Bring Darren’s Paddle on Friday 8pm` schedules Friday at 8 PM in the home timezone. `remind me on Friday at 8pm to Bring Darren’s Paddle` also works.
+- `remind me on Tuesday 7pm that i have an interview on Wednesday at 3pm` schedules Tuesday at 7 PM; Wednesday at 3 PM stays in the notification text. Simple schedule-first weekday forms use local parsing too, including `Tuesday7pm`.
 - Simple message-first weekday requests such as `remind me to reply PF1101A Tutorial session 5 discussion thread on Wednesday 10am` are parsed locally without Groq, preserving the course code and message.
 - A due time or delay creates an independent reminder: `tonight at 11.50pm`, `tomorrow at 9am`, or `in 15 minutes`.
 - A lead time before a named event links the reminder to that event: `15 minutes before Dental` or `one day before IPPT`.

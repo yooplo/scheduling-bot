@@ -2750,31 +2750,41 @@ def _reminders_from_text(text: str) -> list[ReminderSpec]:
 
 
 def _simple_weekday_reminder(text: str, now: datetime) -> ParsedStandaloneReminder | None:
-    match = re.fullmatch(
-        r"remind\s+me\s+to\s+(?P<message>.+?)\s+"
+    schedule = (
         r"(?P<schedule>(?:(?:on|this|next)\s+)?"
         r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
-        r"\s+(?:at\s+)?(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2}))?\s*(?:am|pm))\s*[.!]?",
+        r"\s*(?:at\s+)?(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2}))?\s*(?:am|pm))"
+    )
+    match = re.fullmatch(
+        r"remind\s+me\s+to\s+(?P<message>.+?)\s+" + schedule + r"\s*[.!]?",
+        text.strip(), flags=re.IGNORECASE,
+    ) or re.fullmatch(
+        r"remind\s+me\s+" + schedule + r"\s+(?:to|that)\s+(?P<message>.+)",
         text.strip(), flags=re.IGNORECASE,
     )
     if (not match or not 1 <= int(match['hour']) <= 12
-            or int(match['minute'] or 0) > 59 or _relative_weekday_date(text, now) is None
+            or int(match['minute'] or 0) > 59
             or not 1 <= len(match['message']) <= 1000):
         return None
+    if re.match(r"remind\s+me\s+to\b", text.strip(), flags=re.IGNORECASE) and _relative_weekday_date(text, now) is None:
+        return None
+    schedule = re.sub(r"(?<=[a-z])(?=\d)", " ", match['schedule'], flags=re.IGNORECASE)
+    if _relative_weekday_date(schedule, now) is None:
+        return None
     reminder = ParsedStandaloneReminder(message=match['message'], due_at=now, confidence="high")
-    _apply_standalone_clock_from_text(reminder, f"remind me {match['schedule']} to {match['message']}", now)
+    _apply_standalone_clock_from_text(reminder, f"remind me {schedule} to {match['message']}", now)
     return reminder
 
 
 def _apply_standalone_clock_from_text(reminder, text: str, now: datetime) -> None:
     """Resolve simple local clocks without using dates inside the reminder message."""
     command = re.match(
-        r"^(?:(?:set|add)(?:\s+me)?\s+(?:a\s+)?reminder|remind\s+me)\b(?P<schedule>.*?)\bto\b",
+        r"^(?:(?:set|add)(?:\s+me)?\s+(?:a\s+)?reminder|remind\s+me)\b(?P<schedule>.*?)\b(?:to|that)\b",
         text.strip(), flags=re.IGNORECASE,
     )
     if not command:
         return
-    schedule = command.group("schedule")
+    schedule = re.sub(r"(?<=[a-z])(?=\d)", " ", command.group("schedule"), flags=re.IGNORECASE)
     if not schedule.strip():
         # Message-first wording: only a simple trailing weekday/clock is a schedule.
         suffix = re.search(

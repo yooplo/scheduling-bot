@@ -201,3 +201,42 @@ async def test_failed_new_reminder_does_not_resume_event_draft(monkeypatch, fail
     assert 123 not in main.pending_event_drafts
     parser.parse_event.assert_not_called()
     assert not calendar.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delimiter", ["to", "that"])
+@pytest.mark.parametrize("clock", ["Tuesday 7pm", "Tuesday7pm", "Tuesday at 7pm"])
+@pytest.mark.parametrize("past", [False, True])
+async def test_schedule_first_weekday_ignores_dates_in_notification(monkeypatch, delimiter, clock, past):
+    now = datetime.fromisoformat("2026-11-17T20:00:00+08:00" if past else "2026-11-16T17:19:00+08:00")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(main, "datetime", Clock)
+    settings = SimpleNamespace(timezone=ZoneInfo("Asia/Singapore"), user_timezone="Asia/Singapore")
+    telegram, calendar, parser, cron = AsyncMock(), Mock(), Mock(), AsyncMock()
+    parser.parse_standalone_reminder.side_effect = RuntimeError("Groq unavailable")
+    message = "i have an interview on wednesday at 3pm"
+    await main.handle_message(123, f"remind me on {clock} {delimiter} {message}",
+                              settings, telegram, calendar, parser, cron)
+    assert not parser.mock_calls and not calendar.mock_calls
+    if past:
+        cron.create_reminder.assert_not_awaited()
+        assert "past" in telegram.send_message.call_args.args[1]
+    else:
+        cron.create_reminder.assert_awaited_once_with(
+            123, message, datetime.fromisoformat("2026-11-17T19:00:00+08:00"))
+        assert "Tue 17 Nov 7:00 PM" in telegram.send_message.call_args.args[1]
+        assert message in telegram.send_message.call_args.args[1]
+
+
+def test_that_delimiter_corrects_wrong_parser_date():
+    reminder = ParsedStandaloneReminder(message="interview on Wednesday at 3pm",
+        due_at="2026-11-21T19:00:00+08:00", confidence="high")
+    main._apply_standalone_clock_from_text(reminder,
+        "set a reminder on Tuesday7pm that interview on Wednesday at 3pm",
+        datetime.fromisoformat("2026-11-16T17:19:00+08:00"))
+    assert reminder.due_at == datetime.fromisoformat("2026-11-17T19:00:00+08:00")
