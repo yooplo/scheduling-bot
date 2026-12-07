@@ -159,9 +159,13 @@ class CalendarClient:
         return self._list_events_between(now, now + timedelta(days=days_ahead))
 
     def list_events_for_day(self, day: date) -> list[CalendarEvent]:
+        return self.list_events_for_days(day, 1)
+
+    def list_events_for_days(self, first_day: date, days: int) -> list[CalendarEvent]:
         local_timezone = ZoneInfo(self._timezone)
-        start = datetime.combine(day, time.min, tzinfo=local_timezone)
-        return self._list_events_between(start, start + timedelta(days=1))
+        start = datetime.combine(first_day, time.min, tzinfo=local_timezone)
+        end = datetime.combine(first_day + timedelta(days=days), time.min, tzinfo=local_timezone)
+        return self._list_events_between(start, end)
 
     def _list_events_between(self, start: datetime, end: datetime, include_internal: bool = False) -> list[CalendarEvent]:
         events: list[CalendarEvent] = []
@@ -169,14 +173,20 @@ class CalendarClient:
         if include_internal and (reminder_calendar_id := self._get_reminder_calendar_id()):
             calendars.append(CalendarInfo(calendar_id=reminder_calendar_id, name=REMINDER_CALENDAR_NAME, access_role="owner"))
         for calendar in calendars:
-            result = self._service.events().list(
-                calendarId=calendar.calendar_id,
-                timeMin=start.isoformat(),
-                timeMax=end.isoformat(),
-                singleEvents=True,
-                orderBy="startTime",
-            ).execute()
-            events.extend(_to_event(item, self._timezone, calendar.calendar_id, calendar.name) for item in result.get("items", []) if item.get("status") != "cancelled")
+            page_token = None
+            while True:
+                query = dict(
+                    calendarId=calendar.calendar_id, timeMin=start.isoformat(),
+                    timeMax=end.isoformat(), singleEvents=True, orderBy="startTime",
+                )
+                if page_token:
+                    query["pageToken"] = page_token
+                result = self._service.events().list(**query).execute()
+                events.extend(_to_event(item, self._timezone, calendar.calendar_id, calendar.name)
+                              for item in result.get("items", []) if item.get("status") != "cancelled")
+                page_token = result.get("nextPageToken")
+                if not page_token:
+                    break
         # Google may include events that began before timeMin but overlap it. Do
         # not show an event once its end time has passed.
         return sorted([event for event in events if (include_internal or not event.is_standalone_reminder) and (event.end is None or event.end > start)], key=lambda event: event.start)
