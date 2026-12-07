@@ -457,7 +457,9 @@ Simple destination weekdays and clock ranges use the same local correction as ad
 - The scheduler checks reminder metadata every minute and sends the Telegram notification once.
 - Common weekly wording (`every Monday`) becomes a Google Calendar `RRULE:FREQ=WEEKLY;BYDAY=...` series. Recurring-series deletion removes the series master.
 - Before inserting an event, the app checks its exact requested interval for overlap across accessible calendars, including dates beyond 30 days. A conflict warning retains the event and offers Add anyway, Change time, and Cancel for five minutes. Recurring requests check only their first occurrence. The full textual `add anyway` request remains supported; those control words are removed before event-title parsing.
-- Free-time requests scan upcoming events and report one-hour-or-longer gaps from 12:00 AM through 11:59 PM.
+- Private free-time requests read all visible calendars and never write events or reminders. Without a date, they search the next seven local calendar days, including today. `today`, `tomorrow`, a single named weekday, or an explicit date narrow the search to that local day. Invalid or conflicting dates prompt for clarification.
+- The default minimum gap is one hour. An optional duration, such as `when am I free Friday for 30 minutes?` or `find free time this week for 2 hours`, selects gaps at least that long. Use minutes or hours; the duration must be a whole number of minutes from 1 to 1440.
+- Results show at most eight chronological gaps clipped to each local calendar day (midnight to midnight). Overnight and multi-day events block every day they overlap; adjacent and overlapping events cannot invent gaps. A busy block ending exactly at midnight does not block the next day. The calendar read includes all result pages, and read failure does not produce availability.
 
 ## 9. Error Handling
 

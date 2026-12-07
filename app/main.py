@@ -8,7 +8,8 @@ import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from functools import wraps
 from uuid import uuid4
 
@@ -1207,15 +1208,19 @@ async def _handle_message(chat_id: int, text: str, settings: Settings, telegram:
             f"⚠️ Delete the entire calendar '{target_calendar.name}' and all of its events? Reply 'confirm delete calendar' within 5 minutes, or 'cancel'.",
         )
     elif _management_action(lowered) is None and any(phrase in lowered for phrase in FREE_TIME_PHRASES):
-        tomorrow = "tomorrow" in lowered or "tmr" in lowered
-        explicit_day = _date_from_text(lowered, settings)
-        if tomorrow or explicit_day:
-            target_day = explicit_day or (datetime.now(settings.timezone).date() + timedelta(days=1))
+        now = datetime.now(settings.timezone)
+        try:
+            target_day, min_minutes = _availability_request(lowered, settings, now)
+        except ValueError as exc:
+            await telegram.send_message(chat_id, str(exc))
+            return
+        first_day, days = (target_day, 1) if target_day is not None else (now.date(), 7)
+        if target_day is not None:
             events = await asyncio.to_thread(calendar.list_events_for_day, target_day)
-            await telegram.send_message(chat_id, _format_free_slots(events, settings, 1, target_day))
         else:
-            events = await asyncio.to_thread(calendar.list_events, 7)
-            await telegram.send_message(chat_id, _format_free_slots(events, settings, 7))
+            events = await asyncio.to_thread(calendar.list_events_for_days, first_day, days)
+        if _turn_is_current(chat_id):
+            await telegram.send_message(chat_id, _format_free_slots(events, settings, days, first_day, min_minutes))
     elif _management_action(lowered) is None and _is_calendar_list_request(lowered):
         calendars = await asyncio.to_thread(calendar.list_calendars)
         await telegram.send_message(chat_id, _format_calendar_list(calendars))
@@ -2165,24 +2170,78 @@ def _is_series_edit(text: str, event: CalendarEvent) -> bool:
     )
 
 
-def _format_free_slots(events: list[CalendarEvent], settings: Settings, days: int, start_day=None) -> str:
-    now = datetime.now(settings.timezone)
-    first_day = start_day or now.date()
-    days_to_check = [first_day + timedelta(days=offset) for offset in range(1 if days == 1 else days)]
+def _availability_request(text: str, settings: Settings, now: datetime) -> tuple[date | None, int]:
+    min_minutes = 60
+    durations = list(re.finditer(
+        r"\bfor\s+(?:at least\s+)?([+\-−]?\d{1,6}(?:\.\d{1,4})?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b",
+        text,
+    ))
+    if durations:
+        match = durations[0]
+        amount = Decimal(match[1].replace("−", "-")) * (60 if match[2].startswith("h") else 1)
+        tail = text[match.end():]
+        if len(durations) != 1 or re.match(r"\s*(?:and\s+)?\d", tail) or not 1 <= amount <= 1440 or amount % 1:
+            raise ValueError("Please give one duration between 1 minute and 24 hours, like 'for 90 minutes'.")
+        min_minutes = int(amount)
+        text = text[:match.start()] + text[match.end():]
+
+    date_text = _without_clock_ranges(text)
+    date_count = len(re.findall(NAMED_DATE_PATTERN, date_text, flags=re.I)) + len(re.findall(NUMERIC_DATE_PATTERN, date_text))
+    relative_words = set(re.findall(r"\b(today|tomorrow|tmr)\b", date_text))
+    relative_days = {1 if word in {"tomorrow", "tmr"} else 0 for word in relative_words}
+    weekdays = re.findall(rf"\b({WEEKDAY_NAMES})\b", date_text, flags=re.I)
+    if date_count > 1 or len(relative_days) > 1 or len(weekdays) > 1 or (date_count and relative_days):
+        raise ValueError("Which day should I check? Please give one date or weekday.")
+    if question := _weekday_date_question(date_text, settings, now):
+        raise ValueError(question)
+    if day := _explicit_schedule_date(date_text, settings, now):
+        return day, min_minutes
+    if relative_days:
+        day = now.date() + timedelta(days=next(iter(relative_days)))
+        if weekdays and weekdays[0][:3].lower() != day.strftime("%a").lower():
+            raise ValueError("Those days don't match. Which day should I check?")
+        return day, min_minutes
+    return _relative_weekday_date(date_text, now), min_minutes
+
+
+def _format_free_slots(
+    events: list[CalendarEvent], settings: Settings, days: int, first_day: date, min_minutes: int,
+) -> str:
+    tz = settings.timezone
+    minimum = timedelta(minutes=min_minutes)
+    busy = sorted(
+        (event.start.astimezone(timezone.utc), event.end.astimezone(timezone.utc))
+        for event in events if event.end is not None
+    )
     slots: list[str] = []
-    for day in days_to_check:
-        day_events = [event for event in events if event.start.astimezone(settings.timezone).date() == day]
-        cursor = datetime.combine(day, datetime.min.time(), tzinfo=settings.timezone)
-        closing = cursor.replace(hour=23, minute=59)
-        for event in sorted(day_events, key=lambda item: item.start):
-            start = event.start.astimezone(settings.timezone)
-            if start - cursor >= timedelta(hours=1):
-                slots.append(f"• {cursor:%a} {cursor.day} {cursor:%b}: {_format_clock(cursor)}–{_format_clock(start)}")
-            if event.end:
-                cursor = max(cursor, event.end.astimezone(settings.timezone))
-        if closing - cursor >= timedelta(hours=1):
-            slots.append(f"• {cursor:%a} {cursor.day} {cursor:%b}: {_format_clock(cursor)}–{_format_clock(closing)}")
-    return "Free time (12:00 AM–11:59 PM):\n" + ("\n".join(slots[:8]) if slots else "No one-hour slots found.")
+    for offset in range(days):
+        day = first_day + timedelta(days=offset)
+        opening = datetime.combine(day, datetime.min.time(), tzinfo=tz).astimezone(timezone.utc)
+        closing = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=tz).astimezone(timezone.utc)
+        cursor = opening
+
+        def add_gap(start: datetime, end: datetime) -> None:
+            if end - start >= minimum:
+                first = _format_clock(start.astimezone(tz))
+                last = "midnight" if end == closing else _format_clock(end.astimezone(tz))
+                slots.append(f"• {day:%a} {day.day} {day:%b}: {first}–{last}")
+
+        for start, end in busy:
+            if end <= max(opening, start):
+                continue
+            if start >= closing:
+                break
+            add_gap(cursor, start)
+            cursor = max(cursor, min(end, closing))
+            if cursor >= closing:
+                break
+        add_gap(cursor, closing)
+        if len(slots) >= 8:
+            break
+    duration = f"{min_minutes} minute{'s' if min_minutes != 1 else ''}"
+    return f"Free time (at least {duration}, local time):\n" + (
+        "\n".join(slots[:8]) if slots else f"No gaps of at least {duration} found."
+    )
 
 
 def _date_from_text(text: str, settings: Settings):
@@ -2469,10 +2528,10 @@ HELP_TOPICS = {
         "Event reminders are attached to appointments. Status history has limits after a restart."),
     "availability": ("Availability", "Availability — send a message like:\n\n"
         "when am I free tmr?\n"
-        "when am I free on 19 September?\n"
+        "when am I free Friday for 30 minutes?\n"
         "find free time this week\n\n"
-        "Results show gaps of at least one hour across your visible calendars, "
-        "from 12:00 AM to 11:59 PM. /now shows the current date, time, and timezone."),
+        "I check your visible calendars for gaps of at least one hour by default. "
+        "Add a duration to change that. Without a date, I check seven days, including today."),
     "calendars": ("Calendars", "Calendars — send a message like:\n\n"
         "/calendars — list calendars and colours\n"
         "create calendar School\n"

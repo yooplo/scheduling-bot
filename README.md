@@ -92,7 +92,7 @@ All requests use `USER_TIMEZONE` (normally `Asia/Singapore`).
 | Delete a calendar | `delete calendar School` or `remove School calendar`, then `confirm delete calendar` |
 | Add to a specific calendar | `Team meeting tomorrow 2pm in Work calendar` |
 | List today/tomorrow | `plans tmr`, `what are my plans tomorrow?`, or `show my schedule today` |
-| Find availability | `when am I free tmr?` or `find free time this week` |
+| Find availability | `when am I free Friday for 30 minutes?` or `find free time this week` |
 | Edit an event | `move IPPT to 4pm` or `update carousel JOOLA to be at Amelia's house` |
 | Edit a whole recurring series | `change the weekly gym series to Tuesdays at 7pm` or `update all gym sessions to be at Studio A` |
 | Delete one event | `remove dentist tomorrow` |
@@ -118,7 +118,9 @@ Successful Updated replies also renew these three buttons for five minutes, incl
 
 Only the latest successful addition, update or calendar move's buttons remain active. A new message dismisses unused buttons. After tapping Change date/time, reply within five minutes; `/cancel` keeps the event unchanged, and a new slash command or explicit add/create/put request replaces the prompt. Buttons and prompts are lost on restart. Invalid answers or failed operations consume the shortcut; inspect your calendar and send a fresh full edit/delete request. Calendar and attached reminder metadata are preserved by these edits.
 
-Free-time results cover the full day, from 12:00 AM through 11:59 PM, and show slots of at least one hour. They include events from every calendar the user can view. New events go to the configured default calendar unless a writable named calendar is explicitly specified.
+Free-time checks read across all your visible calendars, including events that carry over from another day. Ask `when am I free today?` or `when am I free Friday for 30 minutes?`. Without a date, the bot checks the next seven calendar days including today. Results show up to eight gaps within local days, from midnight to midnight. The default minimum gap is one hour; add `for 30 minutes` or `for 2 hours` to change it.
+
+New events go to the configured default calendar unless a writable named calendar is explicitly specified.
 
 Messages that explicitly say `all day` or `whole day` create native Google Calendar all-day events using date-only boundaries, rather than timed events from 12:00 AM to 11:59 PM. Concise forms such as `add Friday whole day with Ames` are parsed deterministically. Multi-day all-day events use Google's exclusive end-date convention.
 
