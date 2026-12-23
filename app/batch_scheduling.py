@@ -45,13 +45,13 @@ def validate_events(result: BatchEventSuggestion, now: datetime, timezone):
     return events
 
 
-def preflight_batch(calendar, events):
+def preflight_batch(calendar, events, default_calendar=None):
     """Check all targets and live conflicts before the first insert."""
     targets = []
     for event in events:
         if event.start <= datetime.now(event.start.tzinfo):
             raise ValueError(f"{event.title} is no longer in the future.")
-        target = calendar.resolve_calendar(event.calendar_name)
+        target = default_calendar if (not event.calendar_name and default_calendar is not None) else calendar.resolve_calendar(event.calendar_name)
         if target is None or target.access_role not in {"owner", "writer"}:
             raise ValueError(f"No writable calendar for {event.title}.")
         conflicts = conflicts_in_intervals(

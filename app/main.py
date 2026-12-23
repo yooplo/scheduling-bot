@@ -15,8 +15,10 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from starlette.background import BackgroundTask
 
-from . import daily_ux
+from . import daily_ux, conversation_state, user_state, preferences, private_ux, personal, timetable
+from .pdf_extract import MAX_BYTES as PDF_LIMIT, extract_pdf
 from .calendar_client import CalendarClient, CalendarMoveError
 from .config import ConfigurationError, Settings, get_settings
 from .cron_client import CronJobClient
@@ -26,6 +28,8 @@ from .message_formatting import format_media_preview
 from .parser import GroqParser, ParseError
 from .telegram_client import TelegramClient, valid_webhook_secret
 from .reliability import get_ledger, ledger_key, is_definite_rejection, timestamp_text
+from .reminder_recovery import (DIRECT_WINDOW, RECOVERY_HORIZON, SWEEP_BUCKET_SECONDS, MAX_JOBS_PER_SWEEP,
+                                event_expired, in_catchup_window, occurrence_due)
 from .batch_scheduling import PendingBatch, validate_events, preflight_batch
 from .smart_scheduling import HORIZON_DAYS, candidate_slots, conflicts_in_intervals, occurrence_intervals, parse_preference
 
@@ -97,6 +101,7 @@ delivered_standalone_reminders: dict[tuple[int, int], float] = {}
 reminder_delivery_history: dict[tuple[int, int], tuple[float, ScheduledReminder]] = {}
 processed_message_updates: dict[tuple[int, int], float] = {}
 last_reminder_scan: dict[int, int] = {}
+last_independent_sweep_bucket: int | None = None
 
 
 async def _ledger():
@@ -112,7 +117,7 @@ async def _claim_delivery(store, key, owner, kind):
     if await _ledger_call(store, "claim", key, owner, kind, ttl=9*86400):
         return "claimed"
     state = await _ledger_call(store, "get", key)
-    return "delivered" if state == "delivered" else "uncertain"
+    return "delivered" if state in {"delivered", "delivered_late"} else "uncertain"
 
 
 async def _record_delivery(store, key, owner, kind, state):
@@ -242,6 +247,40 @@ async def webhook(request: Request, x_telegram_bot_api_secret_token: str | None 
     if not valid_webhook_secret(x_telegram_bot_api_secret_token, settings.telegram_webhook_secret):
         raise HTTPException(status_code=401, detail="Invalid webhook secret")
     update = await request.json()
+    # Only the authenticated private owner can load or consume their own durable
+    # state. Group, unrelated chats and unauthorized senders never access it.
+    callback = update.get("callback_query") or {}
+    incoming = callback.get("message", {}) if callback else (update.get("message") or {})
+    sender = (callback if callback else incoming).get("from", {}).get("id")
+    chat = incoming.get("chat", {})
+    if (user_state.enabled() and type(sender) is int and sender in calendars
+            and chat.get("type") == "private" and chat.get("id") == sender):
+        stores = {
+            "draft": (pending_event_drafts, PendingEventDraft),
+            "preview": (media_previews, PendingEventConflict),
+            "conflict": (pending_event_conflicts, PendingEventConflict),
+            "action": (pending_actions, PendingAction),
+            "calendar_delete": (pending_calendar_deletions, PendingCalendarDeletion),
+            "reminders": (recent_reminder_lists, PendingReminderList),
+            "events": (recent_events, ConversationContext),
+            "event_list": (recent_event_lists, ConversationContext),
+            "batch": (pending_batches, PendingBatch),
+        }
+        try:
+            async with conversation_state.transaction(sender, stores, (("media_request", media_requests),)):
+                return await _process_webhook(update, settings, telegram, calendars, parser, cron)
+        except conversation_state.SnapshotSaveError:
+            # Do not cause Telegram to retry a possibly successful calendar write.
+            logger.warning("Could not persist follow-up state")
+            await telegram.send_message(sender, "Follow-up controls could not be saved. Check your calendar before repeating any changes.")
+            return {"ok": True}
+        except Exception:
+            logger.warning("Private state or webhook processing unavailable")
+            raise HTTPException(status_code=503, detail="Private state unavailable") from None
+    return await _process_webhook(update, settings, telegram, calendars, parser, cron)
+
+
+async def _process_webhook(update, settings, telegram, calendars, parser, cron):
     callback = update.get("callback_query") or {}
     if callback:
         chat_id = callback.get("message", {}).get("chat", {}).get("id")
@@ -254,7 +293,7 @@ async def webhook(request: Request, x_telegram_bot_api_secret_token: str | None 
                 if callback["data"].startswith("rux:"):
                     await daily_ux.reminder_callback(chat_id, callback.get("id", ""), callback["data"], telegram, settings, cron)
                 else:
-                    day = daily_ux.dashboard_day(chat_id, callback["data"])
+                    day = await daily_ux.durable_dashboard_day(chat_id, callback["data"])
                     if day is None:
                         await telegram.answer_callback_query(callback.get("id", ""), "This dashboard has expired.")
                     else:
@@ -269,6 +308,17 @@ async def webhook(request: Request, x_telegram_bot_api_secret_token: str | None 
                 await telegram.answer_callback_query(callback.get("id", ""), "Not available here.")
                 return {"ok": True}
             await handle_batch_callback(chat_id, callback.get("id", ""), callback["data"], telegram, calendars[sender_id])
+            return {"ok": True}
+        if callback.get("data", "").startswith("ux:"):
+            if callback.get("message", {}).get("chat", {}).get("type") != "private" or chat_id != sender_id or sender_id not in calendars:
+                await telegram.answer_callback_query(callback.get("id", ""), "Not available here.")
+                return {"ok": True}
+            try:
+                await handle_private_ux_callback(chat_id, callback.get("id", ""), callback["data"],
+                                                 settings, telegram, calendars[sender_id], parser, cron)
+            except Exception:
+                logger.exception("Private interface callback failed")
+                await telegram.send_message(chat_id, "Unable to complete that. Check your calendar before retrying.")
             return {"ok": True}
         if callback.get("data", "").startswith(("conflict:", "select:", "help:", "created:", "delete:", "media:")):
             if callback.get("message", {}).get("chat", {}).get("type") != "private" or chat_id != sender_id or sender_id not in calendars:
@@ -621,38 +671,157 @@ async def _show_selected_schedule(chat_id, sender_id, target_id, value, settings
     await _send_group_schedule(chat_id, target, calendars[target_id], telegram, settings, day)
 
 
+def _reminder_notification(text, due_at, delayed=False):
+    if not delayed:
+        return f"⏰ {text}"
+    return f"⏰ Delayed reminder (originally due {_format_time(due_at)}):\n{text}"
+
+
+async def _send_calendar_reminder(telegram_user_id, calendar, reminder, telegram, store, now):
+    delayed = in_catchup_window(reminder.due_at, now)
+    if event_expired(reminder, now) or (delayed and not store):
+        return
+    if delayed and not await asyncio.to_thread(calendar.current_reminder_matches, reminder):
+        return
+    text = reminder.reminder.message or (f"Reminder: {reminder.event_title} starts at {_format_time(reminder.due_at + timedelta(minutes=reminder.reminder.minutes_before or 0))}" if reminder.event_title else "Reminder")
+    key = ledger_key("event", telegram_user_id, reminder.calendar_id, reminder.event_id,
+                     reminder.reminder.reminder_id, reminder.due_at.astimezone(timezone.utc).isoformat())
+    decision = await _claim_delivery(store, key, telegram_user_id, "event") if store else "claimed"
+    if decision not in {"claimed", "delivered"}:
+        return
+    if decision == "claimed":
+        try:
+            await telegram.send_message(telegram_user_id, _reminder_notification(text, reminder.due_at, delayed),
+                                        await daily_ux.durable_reminder_buttons(telegram_user_id, text))
+        except Exception as exc:
+            if store:
+                await _record_delivery(store, key, telegram_user_id, "event",
+                                       "retry" if is_definite_rejection(exc) else "uncertain")
+            raise
+        if store:
+            await _record_delivery(store, key, telegram_user_id, "event", "delivered_late" if delayed else "delivered")
+    # Recheck before marking a delayed event in case the user moved or removed it while the alert was sent.
+    if not delayed or await asyncio.to_thread(calendar.current_reminder_matches, reminder):
+        await asyncio.to_thread(calendar.mark_reminder_sent, reminder.event_id, reminder.reminder.reminder_id, reminder.calendar_id)
+
+
+def _standalone_occurrence_key(owner, job_id, due_at):
+    return ledger_key("standalone", owner, job_id, due_at.astimezone(timezone.utc).isoformat() if due_at else "legacy")
+
+
+async def _recover_independent_reminders(settings, telegram, calendars, cron, store, now):
+    """Budget a sparse provider scan, never relying on a truncated title to send."""
+    global last_independent_sweep_bucket
+    bucket = int(now.timestamp()) // SWEEP_BUCKET_SECONDS
+    if last_independent_sweep_bucket == bucket:
+        return
+    # A failed provider request still consumes its bucket's API budget. Durable
+    # claim also prevents duplicate sweeps after a restart.
+    last_independent_sweep_bucket = bucket
+    claim = ledger_key("independent-recovery-sweep", bucket)
+    if not await _ledger_call(store, "claim", claim, "0", "recovery_sweep", ttl=3 * SWEEP_BUCKET_SECONDS):
+        return
+    failed = False
+    inspected = 0
+    try:
+        candidates = await cron.recovery_candidates(set(calendars), now)
+        for candidate in candidates:
+            if inspected >= MAX_JOBS_PER_SWEEP:
+                break
+            if candidate.owner not in calendars or not in_catchup_window(candidate.due_at, now):
+                continue
+            durable_key = _standalone_occurrence_key(candidate.owner, candidate.job_id, candidate.due_at)
+            state = await _ledger_call(store, "get", durable_key)
+            # Claims and uncertain sends may already have reached Telegram. A
+            # delivered weekly occurrence needs no cleanup.
+            if state not in (None, "retry", "delivered", "delivered_late"):
+                continue
+            if candidate.recurrence and state in {"delivered", "delivered_late"}:
+                continue
+            key = (candidate.owner, candidate.job_id)
+            if key in standalone_deliveries_in_flight:
+                continue
+            standalone_deliveries_in_flight.add(key)
+            inspected += 1
+            try:
+                payload = await cron.recovery_payload(candidate, now)
+                if payload:
+                    await _deliver_standalone_reminder(payload, settings, telegram, calendars, cron,
+                                                       recovery=True, verified=True, locked=True, store=store)
+            except Exception:
+                failed = True
+                # Do not log HTTP exceptions, which may include private URLs.
+                logger.warning("Could not reconcile an independent reminder")
+            finally:
+                standalone_deliveries_in_flight.discard(key)
+    except Exception:
+        failed = True
+        logger.warning("Independent reminder catch-up listing unavailable")
+    status = ("Some checks failed at " if failed else "Completed at ") + timestamp_text(int(now.timestamp()))
+    for owner in calendars:
+        await _ledger_call(store, "set", ledger_key("independent-recovery-status", owner),
+                           owner, "recovery_scan", status, ttl=9*86400)
+
+
+async def _safe_independent_recovery(settings, telegram, calendars, cron, store, now):
+    try:
+        await _recover_independent_reminders(settings, telegram, calendars, cron, store, now)
+    except Exception:
+        # Ancillary catch-up failures must not auto-disable the fixed event job.
+        logger.warning("Independent reminder catch-up failed")
+
+
+async def _post_scan_observations(settings, telegram, calendars, cron, store, now):
+    async def personal_checks():
+        local_now = now.astimezone(getattr(settings, "timezone", timezone.utc))
+        for owner, calendar in calendars.items():
+            try:
+                await personal.scheduled(owner, settings, telegram, calendar, local_now)
+            except Exception:
+                logger.warning("Personal agenda/clash observation unavailable")
+    if cron and store:
+        await asyncio.gather(_safe_independent_recovery(settings, telegram, calendars, cron, store, now), personal_checks())
+    else:
+        await personal_checks()
+
+
 @app.post("/scheduled/reminders")
 async def scheduled_reminders(authorization: str | None = Header(default=None)) -> Response:
-    settings, telegram, calendars, _, _ = dependencies()
+    settings, telegram, calendars, _, cron = dependencies()
     if authorization != f"Bearer {settings.scheduler_secret}":
         raise HTTPException(status_code=401, detail="Invalid scheduler secret")
+    store = await _ledger()
+    now = datetime.now(timezone.utc)
+    first_failure = None
     for telegram_user_id, calendar in calendars.items():
-        reminders = await asyncio.to_thread(calendar.due_reminders)
+        scan_failed = False
+        try:
+            reminders = await asyncio.to_thread(calendar.due_reminders)
+        except Exception as exc:
+            reminders = []
+            first_failure = first_failure or exc
+            scan_failed = True
         for reminder in reminders:
-            text = reminder.reminder.message or (f"Reminder: {reminder.event_title} starts at {_format_time(reminder.due_at + timedelta(minutes=reminder.reminder.minutes_before or 0))}" if reminder.event_title else "Reminder")
-            store = await _ledger()
-            key = ledger_key("event", telegram_user_id, reminder.calendar_id, reminder.event_id,
-                             reminder.reminder.reminder_id, reminder.due_at.astimezone(timezone.utc).isoformat())
-            decision = await _claim_delivery(store, key, telegram_user_id, "event") if store else "claimed"
-            if decision not in {"claimed", "delivered"}:
-                continue
-            if decision == "claimed":
-                try:
-                    await telegram.send_message(telegram_user_id, f"⏰ {text}", daily_ux.reminder_buttons(telegram_user_id, text))
-                except Exception as exc:
-                    if store:
-                        await _record_delivery(store, key, telegram_user_id, "event",
-                                               "retry" if is_definite_rejection(exc) else "uncertain")
-                    raise
-                if store:
-                    await _record_delivery(store, key, telegram_user_id, "event", "delivered")
-            await asyncio.to_thread(calendar.mark_reminder_sent, reminder.event_id, reminder.reminder.reminder_id, reminder.calendar_id)
-        last_reminder_scan[telegram_user_id] = int(time.time())
-        store = await _ledger()
-        if store:
-            await _ledger_call(store, "set", ledger_key("scan", telegram_user_id),
-                               telegram_user_id, "scan", "successful", ttl=9*86400)
-    return Response(status_code=204)
+            try:
+                await _send_calendar_reminder(telegram_user_id, calendar, reminder, telegram, store, now)
+            except Exception as exc:
+                first_failure = first_failure or exc
+                scan_failed = True
+        if not scan_failed:
+            last_reminder_scan[telegram_user_id] = int(time.time())
+            if store:
+                await _ledger_call(store, "set", ledger_key("scan", telegram_user_id),
+                                   telegram_user_id, "scan", "successful", ttl=9*86400)
+    if first_failure:
+        if cron and store:
+            # The event scan has already failed; still give independent
+            # reminders their separate chance rather than starving them.
+            await _safe_independent_recovery(settings, telegram, calendars, cron, store, now)
+        raise first_failure
+    background = BackgroundTask(_post_scan_observations, settings, telegram, calendars, cron, store, now)
+    # Ordinary event status reaches the scheduler promptly even if the sparse
+    # recovery sweep needs provider/API round trips afterwards.
+    return Response(status_code=204, background=background)
 
 
 @app.post("/scheduled/daily-agenda")
@@ -673,6 +842,11 @@ async def scheduled_standalone_reminder(request: Request, authorization: str | N
     if authorization != f"Bearer {settings.scheduler_secret}":
         raise HTTPException(status_code=401, detail="Invalid scheduler secret")
     payload = await request.json()
+    return await _deliver_standalone_reminder(payload, settings, telegram, calendars, cron)
+
+
+async def _deliver_standalone_reminder(payload, settings, telegram, calendars, cron, *,
+                                       recovery=False, verified=False, locked=False, store=None):
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid standalone reminder")
     try:
@@ -684,6 +858,7 @@ async def scheduled_standalone_reminder(request: Request, authorization: str | N
     if telegram_user_id not in calendars or not message or not job_id:
         raise HTTPException(status_code=400, detail="Invalid standalone reminder")
     retention_seconds = 86400
+    due_at = None
     if payload.get("recurrence") not in (None, "weekly") or (payload.get("recurrence") and "due_at" not in payload):
         raise HTTPException(status_code=400, detail="Invalid recurrence")
     if "due_at" in payload:
@@ -696,11 +871,8 @@ async def scheduled_standalone_reminder(request: Request, authorization: str | N
         if payload.get("recurrence") == "weekly":
             due_at = due_at.astimezone(getattr(settings, "timezone", due_at.tzinfo))
         now = datetime.now(due_at.tzinfo)
-        if payload.get("recurrence") == "weekly" and now >= due_at:
-            due_at += timedelta(weeks=(now - due_at).days // 7)
-            if due_at > now:
-                due_at -= timedelta(weeks=1)
-        deadline = due_at + timedelta(minutes=CronJobClient.RECOVERY_MINUTES)
+        due_at = occurrence_due(due_at, now, payload.get("recurrence"))
+        deadline = due_at + (RECOVERY_HORIZON if recovery else DIRECT_WINDOW)
         if now < due_at or now > deadline:
             return Response(status_code=204)
         retention_seconds = (deadline - now).total_seconds() + 60
@@ -708,25 +880,28 @@ async def scheduled_standalone_reminder(request: Request, authorization: str | N
         if expiry <= time.monotonic():
             delivered_standalone_reminders.pop(key, None)
     key = (telegram_user_id, job_id)
-    if key in standalone_deliveries_in_flight:
-        return Response(status_code=204)
-    standalone_deliveries_in_flight.add(key)
+    if not locked:
+        if key in standalone_deliveries_in_flight:
+            return Response(status_code=204)
+        standalone_deliveries_in_flight.add(key)
     try:
         if not cron:
             raise HTTPException(status_code=503, detail="Independent reminders are not configured")
         recurrence = payload.get("recurrence")
-        valid = (await cron.is_current_reminder(job_id, telegram_user_id, message, payload.get("due_at"), recurrence="weekly")
-                 if recurrence == "weekly" else await cron.is_current_reminder(job_id, telegram_user_id, message, payload.get("due_at")))
-        if not valid:
-            return Response(status_code=204)
+        if not verified:
+            valid = (await cron.is_current_reminder(job_id, telegram_user_id, message, payload.get("due_at"), recurrence="weekly")
+                     if recurrence == "weekly" else await cron.is_current_reminder(job_id, telegram_user_id, message, payload.get("due_at")))
+            if not valid:
+                return Response(status_code=204)
         observed_delivery = reminder_delivery_history.get(key)
         if "due_at" in payload and observed_delivery and observed_delivery[1].due_at != due_at:
             # The remote update may have succeeded even if its response was lost.
             delivered_standalone_reminders.pop(key, None)
             reminder_delivery_history.pop(key, None)
-        store = await _ledger()
-        durable_key = ledger_key("standalone", telegram_user_id, job_id,
-                                 due_at.astimezone(timezone.utc).isoformat() if "due_at" in payload else "legacy")
+        store = store or await _ledger()
+        if recovery and (not verified or not store or due_at is None or not in_catchup_window(due_at, now)):
+            return Response(status_code=204)
+        durable_key = _standalone_occurrence_key(telegram_user_id, job_id, due_at)
         if key not in delivered_standalone_reminders and store:
             decision = await _claim_delivery(store, durable_key, telegram_user_id, "standalone")
             if decision == "delivered":
@@ -738,9 +913,10 @@ async def scheduled_standalone_reminder(request: Request, authorization: str | N
                 if expiry <= time.monotonic():
                     reminder_delivery_history.pop(history_key, None)
             observed = ScheduledReminder(event_id=f"cron:{job_id}", reminder=ReminderSpec(message=message),
-                due_at=due_at if "due_at" in payload else datetime.now().astimezone(), standalone=True)
+                due_at=due_at if due_at is not None else datetime.now().astimezone(), standalone=True, recurrence=recurrence)
             try:
-                await telegram.send_message(telegram_user_id, f"⏰ {message}", daily_ux.reminder_buttons(telegram_user_id, message))
+                await telegram.send_message(telegram_user_id, _reminder_notification(message, due_at, recovery),
+                                            await daily_ux.durable_reminder_buttons(telegram_user_id, message))
             except Exception as exc:
                 if store:
                     await _record_delivery(store, durable_key, telegram_user_id, "standalone",
@@ -749,17 +925,20 @@ async def scheduled_standalone_reminder(request: Request, authorization: str | N
                 reminder_delivery_history[key] = (time.monotonic() + 86400, observed)
                 raise
             if store:
-                await _record_delivery(store, durable_key, telegram_user_id, "standalone", "delivered")
-            observed.status = "Delivered"
+                await _record_delivery(store, durable_key, telegram_user_id, "standalone", "delivered_late" if recovery else "delivered")
+            observed.status = "Delivered (late)" if recovery else "Delivered"
             reminder_delivery_history[key] = (time.monotonic() + 86400, observed)
             delivered_standalone_reminders[key] = time.monotonic() + retention_seconds
         if cron and payload.get("recurrence") != "weekly":
             try:
                 await cron.delete_reminder(job_id)
             except Exception:
-                logger.exception("Delivered standalone reminder but could not delete cron job job_id=%s", job_id)
+                logger.warning("Delivered standalone reminder but could not delete its cron job")
+                if recovery:
+                    raise
     finally:
-        standalone_deliveries_in_flight.discard(key)
+        if not locked:
+            standalone_deliveries_in_flight.discard(key)
     return Response(status_code=204)
 
 
@@ -768,6 +947,55 @@ async def handle_media_message(chat_id, message, settings, telegram, calendar, p
     _clear_conversation(chat_id)
     for store in (pending_event_drafts, pending_event_conflicts, pending_actions, recent_reminder_lists, pending_calendar_deletions):
         store.pop(chat_id, None)
+    caption = message.get("caption") or ""
+    is_timetable = _timetable_text(caption) is not None
+    document = message.get("document") or {}
+    is_pdf = document.get("mime_type") == "application/pdf"
+    if is_pdf or is_timetable:
+        if is_timetable:
+            try:
+                bounds = timetable.caption_bounds(_timetable_text(caption))
+            except ValueError:
+                await telegram.send_message(chat_id,"For a recurring media timetable, include exact date bounds in the caption, e.g. timetable 2027-01-04 to 2027-03-01.")
+                return
+        else:
+            bounds = None
+        if not is_timetable and _batch_text(caption) is None:
+            await telegram.send_message(chat_id, "For PDF imports, caption a selectable-text PDF 'batch' or 'timetable'.")
+            return
+        image = message.get("photo") or document.get("mime_type") in {"image/jpeg","image/png","image/webp"}
+        if not is_pdf and not image:
+            await telegram.send_message(chat_id, "Send a timetable screenshot or selectable-text PDF with caption 'timetable'.")
+            return
+        marker = object()
+        batch_requests[chat_id] = marker
+        try:
+            if is_pdf:
+                if document.get("file_size",0)>PDF_LIMIT:
+                    raise ValueError("Oversized PDF")
+                data = await telegram.download_file(document["file_id"],PDF_LIMIT)
+                extracted = await asyncio.to_thread(extract_pdf,data)
+                supplied = (_timetable_text(caption) if is_timetable else _batch_text(caption)) or ""
+                source = supplied+"\nPDF text:\n"+extracted
+                if len(source)>8000:
+                    raise ValueError("Too much PDF content")
+                await _prepare_batch(chat_id,source,settings,telegram,parser,marker,recurring=is_timetable,source=True,bounds=bounds)
+            else:
+                media = message["photo"][-1] if message.get("photo") else document
+                mime = "image/jpeg" if message.get("photo") else document.get("mime_type")
+                model = getattr(settings,"groq_vision_model",None)
+                if not model:
+                    raise ValueError("Vision unavailable")
+                limit = PHOTO_LIMIT if message.get("photo") else 10*1024*1024
+                if media.get("file_size",0)>limit:
+                    raise ValueError("Oversized image")
+                data = await telegram.download_file(media["file_id"],limit)
+                await _prepare_batch(chat_id,_timetable_text(caption),settings,telegram,parser,marker,data,mime,model,recurring=True,source=True,bounds=bounds)
+        except Exception:
+            if batch_requests.get(chat_id) is marker and _turn_is_current(chat_id):
+                batch_requests.pop(chat_id,None)
+                await telegram.send_message(chat_id,"Couldn't read that timetable. Use a clear image or selectable-text PDF under 5 MiB and 10 pages, with explicit dates and times. No events were added.")
+        return
     media = message.get("voice") or message.get("audio")
     image = False
     mime_type = None
@@ -780,7 +1008,7 @@ async def handle_media_message(chat_id, message, settings, telegram, calendar, p
         if mime_type in {"image/jpeg", "image/png", "image/webp"}:
             media, image = document, True
     if not media:
-        await telegram.send_message(chat_id, "Send a voice note, audio file, or JPEG/PNG/WebP image of an appointment or invitation. PDFs and videos aren't supported yet.")
+        await telegram.send_message(chat_id, "Send a voice note, audio file, or JPEG/PNG/WebP image of an appointment or invitation. For selectable-text PDFs, use caption 'batch' or 'timetable'. Videos are not supported.")
         return
     if media.get("file_size", 0) > 10 * 1024 * 1024 or media.get("duration", 0) > 300:
         await telegram.send_message(chat_id, "Please send a file under 10 MiB and audio no longer than 5 minutes.")
@@ -878,14 +1106,28 @@ def _batch_text(text):
     return text.strip()[match.end():].strip() if match else None
 
 
-async def _prepare_batch(chat_id, text, settings, telegram, parser, marker, data=None, mime=None, model=None):
+def _timetable_text(text):
+    match = re.match(r"^(?:/timetable(?:@\w+)?|timetable)(?::|\s+|$)", text.strip(), re.I)
+    return text.strip()[match.end():].strip() if match else None
+
+
+async def _prepare_batch(chat_id, text, settings, telegram, parser, marker, data=None, mime=None, model=None, *, recurring=False, source=False, bounds=None):
     try:
         now = datetime.now(settings.timezone)
-        result = await asyncio.to_thread(parser.suggest_batch, text, now, settings.user_timezone, data, mime, model)
-        events = validate_events(result, now, settings.timezone)
+        if recurring:
+            result = (await asyncio.to_thread(parser.suggest_timetable, text, now, settings.user_timezone, data, mime, model)
+                      if source else timetable.parse_text(text))
+            events = timetable.validate(result, now, settings.timezone, bounds)
+        else:
+            result = await asyncio.to_thread(parser.suggest_batch, text, now, settings.user_timezone, data, mime, model)
+            events = validate_events(result, now, settings.timezone)
+        lead = await preferences.default_reminder(chat_id)
+        if lead and not _reminder_instructions(text):
+            for event in events:
+                event.reminders = [ReminderSpec(minutes_before=lead)]
     except ValueError as exc:
         if batch_requests.get(chat_id) is marker and _turn_is_current(chat_id):
-            await telegram.send_message(chat_id, "Could not validate the batch. Please provide exact dates and times, up to ten non-overlapping one-off events.")
+            await telegram.send_message(chat_id, "Could not validate the timetable. Use exact first and last dates, start/end times, up to ten non-overlapping weekly rows, and no exceptions." if recurring else "Could not validate the batch. Please provide exact dates and times, up to ten non-overlapping one-off events.")
         return
     except Exception:
         if batch_requests.get(chat_id) is marker and _turn_is_current(chat_id):
@@ -898,7 +1140,8 @@ async def _prepare_batch(chat_id, text, settings, telegram, parser, marker, data
     pending_batches[chat_id] = PendingBatch(token, time.monotonic() + PENDING_TTL_SECONDS, events)
     rows = [f"{i}. {event.title} — {_format_event_range(event)}"
             + (f" at {event.location}" if event.location else "")
-            + f" [{event.calendar_name or 'default'}]"
+            + f" [{event.calendar_name or 'default'}]" + timetable.preview(event)
+            + (" · " + _reminder_confirmation(event.reminders) if event.reminders else "")
             for i, event in enumerate(events, 1)]
     # Telegram messages have a 4096-character limit. Show all rows separately as needed.
     for row in rows:
@@ -923,7 +1166,21 @@ async def handle_batch_callback(chat_id, callback_id, data, telegram, calendar):
         await telegram.send_message(chat_id, "Batch cancelled. No events added.")
         return
     try:
-        targets = await asyncio.to_thread(preflight_batch, calendar, pending.events)
+        if any(event.recurrence for event in pending.events):
+            targets = []
+            for event in pending.events:
+                target = await preferences.resolve_target(chat_id, calendar, event.calendar_name)
+                if target is None or target.access_role not in {"owner", "writer"}:
+                    raise ValueError(f"No writable calendar for {event.title}.")
+                targets.append(target)
+            targets = await asyncio.to_thread(timetable.preflight, calendar, pending.events, targets)
+        elif any(not event.calendar_name for event in pending.events):
+            default = await preferences.resolve_target(chat_id, calendar)
+            if not default or default.access_role not in {"owner", "writer"}:
+                raise ValueError("Default calendar unavailable.")
+            targets = await asyncio.to_thread(preflight_batch, calendar, pending.events, default)
+        else:
+            targets = await asyncio.to_thread(preflight_batch, calendar, pending.events)
     except ValueError as exc:
         await telegram.send_message(chat_id, f"{exc} No events were added.")
         return
@@ -941,7 +1198,60 @@ async def handle_batch_callback(chat_id, callback_id, data, telegram, calendar):
         except Exception:
             await telegram.send_message(chat_id, f"Batch stopped. Confirmed saved: {', '.join(saved) or 'none'}. The write for {event.title} may be uncertain: check Calendar before retrying.")
             return
-    await telegram.send_message(chat_id, f"Added {len(saved)} events from the batch.")
+    await telegram.send_message(chat_id, f"Added {len(saved)} {'weekly series' if any(event.recurrence for event in pending.events) else 'events'} from the batch.")
+
+
+def _clear_private_ux_conversation(chat_id):
+    # Old async parses lose authority to update state after a menu navigation.
+    active = active_conversation_turn.get()
+    if not active or active[0] != chat_id:
+        conversation_turns.pop(chat_id, None)
+    _clear_conversation(chat_id)
+    for store in (pending_event_drafts, pending_event_conflicts, pending_actions, recent_reminder_lists, pending_calendar_deletions):
+        store.pop(chat_id, None)
+
+
+async def handle_private_ux_callback(chat_id, callback_id, data, settings, telegram, calendar, parser, cron):
+    parts = data.split(":")
+    await telegram.answer_callback_query(callback_id)
+    if len(parts) == 3 and parts[1] == "menu":
+        action = parts[2]
+        if action in {"today", "week", "tasks", "reminders", "settings", "help", "list"}:
+            _clear_private_ux_conversation(chat_id)
+            await handle_message(chat_id, "list" if action == "list" else "/" + action,
+                                 settings, telegram, calendar, parser, cron)
+        elif action == "home":
+            _clear_private_ux_conversation(chat_id)
+            await private_ux.menu(chat_id, telegram)
+        elif action == "add":
+            _clear_private_ux_conversation(chat_id)
+            await telegram.send_message(chat_id, "Tell me the event, date and time or duration. For example:\nDinner Friday 7–9pm at La Pasta\nGym every Monday 8–9pm\nOr send a photo or voice note.")
+        return
+    if parts == ["ux", "settings", "calendar"]:
+        await preferences.calendar_picker(chat_id, telegram, calendar)
+        return
+    cal_match = re.fullmatch(r"ux:cal:([a-f0-9]{32}):(\d{1,2})", data)
+    if cal_match:
+        if await preferences.select_calendar(chat_id, cal_match[1], int(cal_match[2]), telegram, calendar):
+            await preferences.show_settings(chat_id, settings, telegram, calendar)
+        return
+    event_match = re.fullmatch(r"ux:event:([a-f0-9]{32}):(\d{1,2}):(edit|delete)", data)
+    if event_match:
+        event = await private_ux.select_event(chat_id, event_match[1], int(event_match[2]), calendar)
+        if event is None:
+            await telegram.send_message(chat_id, "That event or listing changed or expired. Send 'list' again.")
+            return
+        _clear_private_ux_conversation(chat_id)
+        if event_match[3] == "delete":
+            await _ask_delete_confirmation(chat_id, event, telegram, series=False)
+        else:
+            pending_actions[chat_id] = PendingAction([event], time.monotonic() + PENDING_TTL_SECONDS,
+                                                      "created_edit", "", uuid4().hex)
+            await telegram.send_message(chat_id, f"Change {event.title} — {_format_event_range(event)}?\nReply with a new time/date (e.g. Friday 4pm), or /cancel.")
+        return
+    undo_match = re.fullmatch(r"ux:undo:([a-f0-9]{32})", data)
+    if undo_match:
+        await private_ux.undo(chat_id, undo_match[1], calendar, cron, telegram)
 
 
 def _clear_conversation(chat_id):
@@ -1080,6 +1390,14 @@ def _replaces_pending_followup(text: str, action: str) -> bool:
 
 @_conversation_handler()
 async def handle_message(chat_id, text, settings, telegram, calendar, parser, cron=None):
+    command = _telegram_command(text)
+    if command in {"menu", "settings"}:
+        _clear_private_ux_conversation(chat_id)
+        if command == "menu":
+            await private_ux.menu(chat_id, telegram)
+        else:
+            await preferences.handle_settings(chat_id, text, settings, telegram, calendar)
+        return
     if _telegram_command(text) == "status":
         await _show_service_status(chat_id, telegram, calendar, parser)
         return
@@ -1092,6 +1410,23 @@ async def handle_message(chat_id, text, settings, telegram, calendar, parser, cr
         return
     pending_batches.pop(chat_id, None)
     batch_requests.pop(chat_id, None)
+    if personal.command(text):
+        _clear_conversation(chat_id)
+        for store in (pending_event_drafts,pending_event_conflicts,pending_actions,recent_reminder_lists,pending_calendar_deletions):
+            store.pop(chat_id,None)
+        await personal.handle(chat_id,text,settings,telegram,calendar)
+        return
+    if (table_text := _timetable_text(text)) is not None:
+        _clear_conversation(chat_id)
+        for store in (pending_event_drafts,pending_event_conflicts,pending_actions,recent_reminder_lists,pending_calendar_deletions):
+            store.pop(chat_id,None)
+        if not table_text:
+            await telegram.send_message(chat_id,"Use /timetable Class | 2027-01-04 17:00-18:00 | 2027-03-01 (optional | Calendar). Separate rows with semicolons, or caption an image or PDF 'timetable 2027-01-04 to 2027-03-01'.")
+            return
+        marker = object()
+        batch_requests[chat_id] = marker
+        await _prepare_batch(chat_id,table_text,settings,telegram,parser,marker,recurring=True)
+        return
     if command == "suggest" or (re.match(r"^suggest (?:a |the |best )?times?\b", lower)
                                 and not (lower == "suggest times" and chat_id in pending_event_conflicts)):
         await _suggest_available_times(chat_id, text, settings, telegram, calendar)
@@ -1384,9 +1719,50 @@ async def _handle_message(chat_id: int, text: str, settings: Settings, telegram:
             return
         selected_reminder = recent_reminders.reminders[index]
         recent_reminder_lists.pop(chat_id, None)
-        await _remove_scheduled_reminder(selected_reminder, calendar, cron)
+        if selected_reminder.event_id.startswith("cron:"):
+            job_id = int(selected_reminder.event_id.removeprefix("cron:"))
+            key = (chat_id, job_id)
+            if not cron or key in standalone_deliveries_in_flight:
+                await telegram.send_message(chat_id, "This reminder is unavailable or being delivered. Please list reminders again.")
+                return
+            standalone_deliveries_in_flight.add(key)
+            try:
+                current = await cron.list_reminders(chat_id)
+                if not any(r.event_id == selected_reminder.event_id and r.due_at == selected_reminder.due_at
+                           and r.reminder.message == selected_reminder.reminder.message
+                           and r.recurrence == selected_reminder.recurrence for r in current):
+                    await telegram.send_message(chat_id, "That reminder changed. Please list reminders again.")
+                    return
+                verifier = getattr(cron, "verified_removal_snapshot", None)
+                if verifier:
+                    verified = await verifier(chat_id, selected_reminder)
+                    if not isinstance(verified, ScheduledReminder):
+                        await telegram.send_message(chat_id, "That reminder changed or could not be verified. Please list reminders again.")
+                        return
+                    selected_reminder = verified
+                await _remove_scheduled_reminder(selected_reminder, calendar, cron)
+            finally:
+                standalone_deliveries_in_flight.discard(key)
+        elif not selected_reminder.standalone:
+            if not await asyncio.to_thread(calendar.remove_scheduled_reminder_checked, selected_reminder):
+                await telegram.send_message(chat_id, "That reminder changed. Please list reminders again.")
+                return
+        else:
+            await _remove_scheduled_reminder(selected_reminder, calendar, cron)
         label = selected_reminder.reminder.message or selected_reminder.event_title or "Reminder"
-        await telegram.send_message(chat_id, f"🔕 Reminder removed: {label}")
+        button = None
+        if selected_reminder.status != "Legacy timing unverified" and selected_reminder.due_at > datetime.now(settings.timezone) + timedelta(minutes=1) and (
+                selected_reminder.event_id.startswith("cron:") or not selected_reminder.standalone):
+            try:
+                button = await private_ux.register_undo(chat_id, {"kind": "reminder",
+                    "reminder": selected_reminder.model_dump(mode="json")})
+            except Exception:
+                logger.warning("Couldn't store reminder undo")
+        message = f"🔕 Reminder removed: {label}"
+        if button:
+            await telegram.send_message(chat_id, message, {"inline_keyboard": [[button]]})
+        else:
+            await telegram.send_message(chat_id, message)
         return
     if recent_reminders and not any(phrase in lowered for phrase in REMINDER_LIST_PHRASES):
         recent_reminder_lists.pop(chat_id, None)
@@ -1648,8 +2024,22 @@ async def _handle_message(chat_id: int, text: str, settings: Settings, telegram:
         if not events:
             await telegram.send_message(chat_id, f"No events for {heading.lower().replace(' events', '')}.")
         else:
-            lines = [_format_event_listing(event, index=index) for index, event in enumerate(events, 1)]
-            await telegram.send_message(chat_id, heading + ":\n\n" + "\n\n".join(lines))
+            token = None
+            for offset in range(0, len(events), 10):
+                chunk = events[offset:offset+10]
+                lines = [_format_event_listing(event, index=index) for index, event in enumerate(chunk, offset+1)]
+                try:
+                    markup, token = await private_ux.listing_markup(chat_id, events, offset, token)
+                except Exception:
+                    markup = {"inline_keyboard": []}
+                    logger.warning("Couldn't store schedule listing buttons")
+                if offset >= 90:
+                    markup = {"inline_keyboard": []}
+                for j, message in enumerate(_chunk_section_message(heading + ":", lines)):
+                    if j == 0 and markup["inline_keyboard"]:
+                        await telegram.send_message(chat_id, message, markup)
+                    else:
+                        await telegram.send_message(chat_id, message)
     else:
         await _add_event(chat_id, text, settings, telegram, calendar, parser)
 
@@ -1728,6 +2118,10 @@ async def _add_event(chat_id, text, settings, telegram, calendar, parser, now=No
             event.reminders.append(reminder)
     elif reminder_instructions is None and not event.reminders and event.reminder_minutes:
         event.reminders = [ReminderSpec(minutes_before=event.reminder_minutes, message=_reminder_message_from_text(text))]
+    if reminder_instructions is None and not event.reminders and not re.search(r"\b(?:no|without|disable|skip) (?:a )?reminders?\b", text, re.I):
+        lead = await preferences.default_reminder(chat_id)
+        if lead:
+            event.reminders = [ReminderSpec(minutes_before=lead)]
     event.reminder_minutes = event.reminders[0].minutes_before if event.reminders else None
     _apply_recurrence_from_text(event, text)
     if event.start.tzinfo is not None and event.end.tzinfo is not None:
@@ -1777,9 +2171,8 @@ async def _suggest_available_times(chat_id, text, settings, telegram, calendar):
             await telegram.send_message(chat_id, "That date has already passed.")
             return
         events = await asyncio.to_thread(calendar._list_events_between, start, end)
-        account = settings.account_for(chat_id) if callable(getattr(settings, "account_for", None)) else None
-        preferred = parse_preference(account.preferred_hours) if account else None
-        work = parse_preference(account.work_hours) if account else None
+        preferred_value, work_value = await preferences.effective_hours(chat_id, settings)
+        preferred, work = parse_preference(preferred_value), parse_preference(work_value)
         duration = timedelta(minutes=minutes)
         slots = []
         for candidate in candidate_slots(start, end, duration, events, preferred, work):
@@ -1805,6 +2198,8 @@ async def _check_proposed_intervals(calendar, event, existing=None, series=False
     tzname = getattr(calendar, "_timezone", None)
     tz = ZoneInfo(tzname) if isinstance(tzname, str) else None
     intervals = occurrence_intervals(event, rule, tz)
+    if existing is not None and not existing.blocks_time:
+        return []
     events = await asyncio.to_thread(calendar._list_events_between, intervals[0][0], max(end for _, end in intervals))
     return conflicts_in_intervals(events, intervals, existing, series)
 
@@ -1927,10 +2322,9 @@ async def _suggest_conflict_times(chat_id, pending, telegram, calendar, lookup_t
         return
     occupied = sorted((event for event in events if not pending.existing or
                        (event.event_id, event.calendar_id) != (pending.existing.event_id, pending.existing.calendar_id)), key=lambda event: event.start)
-    account = settings.account_for(chat_id) if settings and callable(getattr(settings, "account_for", None)) else None
-    preferred = parse_preference(account.preferred_hours) if account else None
-    work = parse_preference(account.work_hours) if account else None
-    if account and (preferred or work):
+    preferred_value, work_value = await preferences.effective_hours(chat_id, settings)
+    preferred, work = parse_preference(preferred_value), parse_preference(work_value)
+    if settings and (preferred or work):
         start = start.astimezone(settings.timezone)
         horizon = start + timedelta(days=7)
     choices = []
@@ -1965,7 +2359,7 @@ async def _suggest_conflict_times(chat_id, pending, telegram, calendar, lookup_t
 async def _create_event(chat_id, event, telegram, calendar):
     if not _turn_is_current(chat_id):
         return
-    target_calendar = await asyncio.to_thread(calendar.resolve_calendar, event.calendar_name)
+    target_calendar = await preferences.resolve_target(chat_id, calendar, event.calendar_name)
     if not _turn_is_current(chat_id):
         return
     if target_calendar is None:
@@ -1991,7 +2385,7 @@ async def _create_event(chat_id, event, telegram, calendar):
                             f"✅ Added: {created.title} — {_format_event_range(created)}{calendar_confirmation}{recurrence_confirmation}{reminder_confirmation}")
 
 
-async def _send_saved_event(chat_id, created, recurring, telegram, message):
+async def _send_saved_event(chat_id, created, recurring, telegram, message, undo_button=None):
     if not _turn_is_current(chat_id):
         await telegram.send_message(chat_id, message)
         return
@@ -2007,7 +2401,7 @@ async def _send_saved_event(chat_id, created, recurring, telegram, message):
         ("Delete series" if recurring else "Delete this event", "delete"),
     )]
     controls = "\nThese buttons affect the whole series." if recurring else ""
-    await telegram.send_message(chat_id, f"{message}{controls}\nChange or delete using the buttons within 5 minutes.", {"inline_keyboard": [buttons[:2], buttons[2:]]})
+    await telegram.send_message(chat_id, f"{message}{controls}\nChange or delete using the buttons within 5 minutes.", {"inline_keyboard": [buttons[:2], buttons[2:]] + ([[undo_button]] if undo_button else [])})
 
 
 @_conversation_handler(callback=True)
@@ -2325,7 +2719,14 @@ async def _commit_edit(chat_id, existing, edited, series, telegram, calendar):
         updated = await asyncio.to_thread(calendar.update_event, existing, edited)
         message = _format_update_confirmation(updated)
     if pending_actions.get(chat_id) is current_pending:
-        await _send_saved_event(chat_id, updated, series, telegram, message)
+        undo_button = None
+        if not series and not existing.recurring_event_id and not updated.recurring_event_id and updated.etag and existing.end:
+            try:
+                undo_button = await private_ux.register_undo(chat_id, {"kind": "edit",
+                    "old": existing.model_dump(mode="json"), "updated": updated.model_dump(mode="json")})
+            except Exception:
+                logger.warning("Couldn't store edit undo")
+        await _send_saved_event(chat_id, updated, series, telegram, message, undo_button)
     else:
         await telegram.send_message(chat_id, message)
 
@@ -2553,7 +2954,7 @@ def _format_free_slots(
     minimum = timedelta(minutes=min_minutes)
     busy = sorted(
         (event.start.astimezone(timezone.utc), event.end.astimezone(timezone.utc))
-        for event in events if event.end is not None
+        for event in events if event.end is not None and event.blocks_time
     )
     slots: list[str] = []
     for offset in range(days):
@@ -2844,61 +3245,75 @@ def _format_time(value: datetime | None) -> str:
 
 
 HELP_TOPICS = {
-    "events": ("Events", "Events — send a message like:\n\n"
-        "Dentist tomorrow 2–3pm\n"
-        "Add Drills at TSA@JK on Monday 8-10pm\n"
-        "move Drills to Tue 20:00-22:00\n"
-        "add Friday whole day with Ames\n"
-        "Gym every Monday at 8pm for 1 hour\n"
-        "what are my plans tomorrow?\n"
-        "move Dentist to Friday at 4pm\n"
-        "delete Dentist tomorrow\n\n"
-        "A weekday uses the next matching day, including today; 'next Monday' on Monday means one week later. "
-        "Mon–Sun abbreviations and 24-hour ranges work too. If a weekday and date disagree, I ask which date to use. "
-        "For overnight ranges, use '11pm-1am' or '23:00-01:00'. "
-        "I ask for missing dates, times, or duration. Tap an event if several match. "
-        "Every event or series deletion asks for confirmation; one-off event deletions can be undone for 5 minutes. "
-        "Conflicts are checked at the requested date, even months ahead, and offer Add anyway (or Apply anyway for edits) and Cancel. "
-        "Recurring events check conflicts for the next 56 days, not indefinitely. Send /batch followed by dated event details, or a photo captioned batch, to review multiple one-off events. "
-        "After adding or updating, Change date/time, Change calendar and Delete this event buttons work for 5 minutes; date-only replies keep the time and duration. Recurring-series buttons affect the whole series. "
-        "Say 'weekly series' when editing or deleting all occurrences. "
-        "For 5 minutes after saving, say 'make it 4pm', 'actually Sunday', or 'remind me an hour before'. "
-        "After listing events, say 'move the second one to Friday'. "
-        "Send a voice note, audio file or invitation image to review an event suggestion before adding it."),
-    "reminders": ("Reminders", "Reminders — send a message like:\n\n"
-        "remind me in 10 minutes to check the oven\n"
-        "remind me every Sunday at 8pm to check the roster\n"
-        "Tap Snooze or Done on delivered reminders.\n"
-        "remind me 15 minutes before Dental\n"
-        "add another reminder for Dental 1 hour before\n"
-        "/reminders — list upcoming reminders\n"
-        "update 1 to 11.30am — change an independent reminder's time after listing\n"
-        "/reminder_status — check delivery status\n"
-        "/status — check service availability\n"
-        "remove 2 — remove item 2 after listing reminders\n\n"
-        "Independent reminders send a Telegram message without creating an event. "
-        "Event reminders are attached to appointments. Status history has limits after a restart."),
-    "availability": ("Availability", "Availability — send a message like:\n\n"
-        "when am I free tmr?\n"
-        "when am I free Friday for 30 minutes?\n"
-        "find free time this week\n"
-        "/suggest 90 minutes tomorrow — suggest times using your configured hours\n\n"
-        "I check your visible calendars for gaps of at least one hour by default. "
-        "Add a duration to change that. Without a date, I check seven days, including today."),
-    "calendars": ("Calendars", "Calendars — send a message like:\n\n"
-        "/calendars — list calendars and colours\n"
-        "create calendar School\n"
-        "Team meeting tomorrow 2–3pm in Work calendar\n"
-        "delete calendar School\n\n"
-        "Deleting a calendar requires 'confirm delete calendar'; reply 'cancel' to stop. "
-        "The primary calendar cannot be deleted. Add events only to calendars you can write to."),
+    "events": ("Events", "📅 Create events\n\n"
+        "Try typing:\n"
+        "• Dentist tomorrow 2–3pm\n"
+        "• Add Drills at TSA@JK on Monday 8-10pm\n"
+        "• add Friday whole day with Ames\n"
+        "• Gym every Monday at 8pm for 1 hour\n\n"
+        "A weekday means the next matching day, including today; 'next Monday' on Monday means one week later. "
+        "If weekday and date disagree, I ask. Overnight: '11pm-1am' or '23:00-01:00'.\n\n"
+        "I ask for missing details and check conflicts, even months ahead. Recurring events check conflicts for the next 56 days. "
+        "Choose Add anyway only if you want the overlap."),
+    "manage": ("Manage events", "✏️ View, edit and delete\n\n"
+        "• list — next 7 days\n• what are my plans tomorrow?\n"
+        "• move Drills to Tue 20:00-22:00\n• delete Dentist tomorrow\n\n"
+        "Tap Edit/Delete beside a numbered event. Change date/time, Change calendar and Delete this event buttons work for 5 minutes after saving. "
+        "You can type 'actually Sunday' or 'make it 4pm'. Say 'weekly series' to change all sessions.\n\n"
+        "Deletion requires confirmation. Use Undo within 5 minutes for supported one-off changes; if an event changed since the edit, Undo will refuse."),
+    "reminders": ("Reminders", "🔔 Get reminded\n\n"
+        "• remind me in 10 minutes to check the oven\n"
+        "• remind me every Sunday at 8pm to check the roster\n"
+        "• remind me 15 minutes before Dental\n"
+        "• add another reminder for Dental 1 hour before\n\n"
+        "/reminders — upcoming reminders\n"
+        "After listing, 'update 1 to 11.30am' changes an independent reminder; 'remove 2' removes item 2. "
+        "Undo can restore supported future removals for 5 minutes. Tap Snooze or Done on notifications.\n\n"
+        "/reminder_status — delivery history\n/status — service availability\n"
+        "Late catch-up is bounded; uncertain sends are not automatically repeated."),
+    "availability": ("Availability", "🕒 Find time\n\n"
+        "• when am I free tmr?\n"
+        "• when am I free Friday for 30 minutes?\n"
+        "• find free time this week\n"
+        "• /suggest 90 minutes tomorrow\n\n"
+        "Calendar events marked Free do not block availability. Busy all-day and overnight events do. "
+        "The default gap is 1 hour; without a date I check 7 days. /settings sets preferred/work hours for smart suggestions. "
+        "In the authorized group, ask 'when are we both free for two hours this weekend?'"),
+    "calendars": ("Calendars", "🗂 Manage calendars\n\n"
+        "• /calendars — list calendars and colours\n"
+        "• create calendar School\n"
+        "• Team meeting tomorrow 2–3pm in Work calendar\n"
+        "• delete calendar School\n\n"
+        "Deletion requires 'confirm delete calendar'. Your primary calendar cannot be deleted. "
+        "Use /settings calendar Work for future events."),
+    "settings": ("Settings", "⚙️ Personal preferences\n\n"
+        "/settings — show values and choose a calendar\n"
+        "/settings work 09:00-18:00 — weekdays\n"
+        "/settings preferred 18:00-22:00 — daily\n"
+        "/settings calendar Work — default calendar\n"
+        "/settings reminder 15 — minutes before new events\n\n"
+        "Use off for hours/reminders, reset for hours/calendar. Explicit instructions override defaults."),
+    "assistant": ("Planning & tasks", "📝 Plan the week\n\n"
+        "/week — calendar, deadlines and free windows\n/tasks — list tasks\n"
+        "/task add Review notes | 2027-01-15 | high | 60\n"
+        "/task suggest <id> — find time\n/task done <id> — complete\n"
+        "/task remove <id> — then /task confirm remove <id>\n\n"
+        "/alerts on or off — new clash alerts\n/weekly on or off — Monday agenda\nBoth notifications are off by default."),
+    "import": ("Import", "📎 Import events\n\n"
+        "Send a photo, voice note, or audio file for a single event preview.\n"
+        "For dated one-offs: /batch Dentist 12 Jan 2027 2pm-3pm; Drills 13 Jan 2027 6pm-7pm. "
+        "Or caption a photo or text PDF 'batch'.\n\n"
+        "Weekly timetable: /timetable Class | 2027-01-04 17:00-18:00 | 2027-03-01. "
+        "Caption a photo or text PDF 'timetable 2027-01-04 to 2027-03-01' with actual dates. "
+        "Up to ten rows, 26 weekly occurrences, no OCR or term-break exceptions. Review and confirm before anything is added."),
 }
 
 
 async def _send_help(chat_id, telegram, topic="menu"):
     if topic == "menu":
-        text = "What would you like to do? Choose a category for example messages.\n\n/now — current date, time, and timezone\n/today — events, free slots and reminders\nSend a photo or voice note for an AI preview, then reply use media to process it.\nSend /help anytime to return here."
-        buttons = [[{"text": title, "callback_data": f"help:{key}"}] for key, (title, _) in HELP_TOPICS.items()]
+        text = "What would you like to do? Choose a category for example messages.\n\n/menu — interactive dashboard\n/today — events, free slots and reminders\n/week — week overview\n/tasks — task list\n/now — local date, time, timezone\nSend a photo or voice note for an event preview.\nTap a topic below for examples."
+        choices = [{"text": title, "callback_data": f"help:{key}"} for key, (title, _) in HELP_TOPICS.items()]
+        buttons = [choices[i:i+2] for i in range(0, len(choices), 2)]
     else:
         text = HELP_TOPICS[topic][1]
         buttons = [[{"text": "Back", "callback_data": "help:menu"}]]
@@ -2914,7 +3329,7 @@ def _welcome_message(first_name: str) -> str:
         "• What are my plans on 19 Aug?\n"
         "• When am I free tomorrow?\n"
         "• Remind me 30 minutes before IPPT\n\n"
-        "Commands: /reminders · /reminder_status · /calendars · /now\n"
+        "Commands: /menu · /today · /week · /tasks · /reminders · /settings\n"
         "Send /help to explore features, or ‘list’ to see upcoming events."
     )
 
@@ -2946,6 +3361,8 @@ def _format_event_range(event: CalendarEvent) -> str:
 def _format_event_listing(event: CalendarEvent, index: int | None = None, bullet: bool = False) -> str:
     prefix = "•" if bullet else f"{index}."
     lines = [f"{prefix} {event.title}", f"   {_format_event_range(event)}"]
+    if event.transparency == "transparent":
+        lines.append("   Free (does not block time)")
     if event.calendar_name:
         lines.append(f"   🗓️ {event.calendar_name}")
     if event.location:
@@ -3018,19 +3435,23 @@ async def _show_service_status(chat_id, telegram, calendar, parser):
         probe(google), probe(telegram.check_connection), probe(ai))
     scan = last_reminder_scan.get(chat_id)
     ledger_status = "Not configured (restart loses delivery observations)"
+    recovery_status = "Not configured"
     try:
         store = await _ledger()
         if store:
             rows = await _ledger_call(store, "list", owner=chat_id)
             scan = next((row["updated"] for row in rows if row["kind"] == "scan"), scan)
             ledger_status = "Available"
+            recovery_status = await _ledger_call(store, "get", ledger_key("independent-recovery-status", chat_id)) or "No sweep yet"
     except Exception:
         ledger_status = "Unavailable"
+        recovery_status = "Unavailable"
     await telegram.send_message(chat_id, (
         "Service status (read-only probes):\n"
         f"Google Calendar: {google_state}\nTelegram API/webhook: {telegram_state}\n"
         f"AI model visibility: {ai_state}\nLast successful reminder scan: {timestamp_text(scan)}\n"
         f"Delivery ledger: {ledger_status}\n"
+        f"Independent catch-up: {recovery_status}\n"
         "A healthy probe does not guarantee future delivery."
     ))
 
@@ -3067,8 +3488,10 @@ async def _show_reminder_status(chat_id, telegram, calendar, cron):
             durable = [item for item in entries if item["kind"] != "scan"]
             if durable:
                 footer += "\nDurable delivery records (most recent 25; no message content):"
-                footer += "".join(f"\n{item['kind']}: {item['state']} — {timestamp_text(item['updated'])}" for item in durable)
-            footer += "\nConfigured ledger records survive process restart."
+                footer += "".join(f"\n{item['kind']}: {item['state'].replace('_', ' ')} — {timestamp_text(item['updated'])}" for item in durable)
+            recovery_status = await _ledger_call(store, "get", ledger_key("independent-recovery-status", chat_id)) or "No sweep yet"
+            footer += f"\nIndependent catch-up: {recovery_status}."
+            footer += "\nConfigured ledger records survive process restart; claimed/uncertain does not mean delivered. Catch-up is limited to 24 hours."
     except Exception:
         unavailable.append("delivery ledger")
     if unavailable:

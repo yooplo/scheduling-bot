@@ -38,6 +38,8 @@ def occurrence_intervals(event, rule=None, local_timezone=None):
 def conflicts_in_intervals(events, intervals, existing=None, series=False):
     conflicts = []
     for event in events:
+        if not event.blocks_time:
+            continue
         if existing and event.calendar_id == existing.calendar_id and (
                 event.event_id == existing.event_id or
                 series and existing.recurring_event_id and
@@ -62,6 +64,7 @@ def parse_preference(value):
 
 
 def candidate_slots(start, horizon, duration, occupied, preferred=None, work=None):
+    occupied = [event for event in occupied if event.blocks_time]
     if preferred or work:
         day = start.date()
         while day <= horizon.date():

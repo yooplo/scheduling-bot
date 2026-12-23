@@ -12,7 +12,7 @@ class FakeTelegram:
     def __init__(self):
         self.messages = []
 
-    async def send_message(self, chat_id, text):
+    async def send_message(self, chat_id, text, reply_markup=None):
         self.messages.append((chat_id, text))
 
 
@@ -89,9 +89,10 @@ async def test_numbered_reminder_removal_uses_the_recent_reminder_list():
     class Cron:
         def __init__(self):
             self.deleted = []
+            self.now = datetime.now(ZoneInfo("Asia/Singapore")).replace(second=0, microsecond=0)
 
         async def list_reminders(self, _chat_id):
-            now = datetime.now(ZoneInfo("Asia/Singapore"))
+            now = self.now
             return [
                 ScheduledReminder(event_id="cron:10", reminder=ReminderSpec(message="First"), due_at=now + timedelta(hours=1), standalone=True),
                 ScheduledReminder(event_id="cron:20", reminder=ReminderSpec(message="Second"), due_at=now + timedelta(hours=2), standalone=True),
