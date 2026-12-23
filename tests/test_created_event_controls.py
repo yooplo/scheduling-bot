@@ -27,6 +27,7 @@ def flow(monkeypatch):
         **edited.model_dump(exclude={"action", "confidence", "recurrence"}),
     )
     calendar.update_series.side_effect = calendar.update_event.side_effect
+    calendar.series_recurrence.return_value = "RRULE:FREQ=WEEKLY;BYDAY=MO"
     parser.parse_edit.side_effect = lambda message, existing, tz: ParsedEdit(
         title=existing.title, location=existing.location, confidence="high", all_day=existing.all_day,
         start=existing.start.replace(hour=16), end=existing.start.replace(hour=18),

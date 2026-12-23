@@ -27,6 +27,8 @@ class CalendarAccount:
     google_refresh_token: str
     google_calendar_id: str
     telegram_username: str | None = None
+    preferred_hours: str | None = None
+    work_hours: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,15 @@ def _calendar_accounts() -> tuple[CalendarAccount, ...]:
             user_id = int(user_id_value)
         except ValueError as exc:
             raise ConfigurationError(f"{user_name} must be numeric") from exc
-        accounts.append(CalendarAccount(user_id, refresh_token, os.getenv(calendar_name, "primary").strip() or "primary", username))
+        preferred = os.getenv(f"TELEGRAM_USER_{index}_PREFERRED_HOURS", "").strip() or None
+        work = os.getenv(f"TELEGRAM_USER_{index}_WORK_HOURS", "").strip() or None
+        from .smart_scheduling import parse_preference
+        try:
+            parse_preference(preferred)
+            parse_preference(work)
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid scheduling hours for Telegram user {index}") from exc
+        accounts.append(CalendarAccount(user_id, refresh_token, os.getenv(calendar_name, "primary").strip() or "primary", username, preferred, work))
     # Preserve an existing single-user deployment until its environment values
     # are migrated to the numbered names.
     if not accounts:

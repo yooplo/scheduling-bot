@@ -106,6 +106,7 @@ class ScheduledReminder(BaseModel):
     event_title: str | None = None
     standalone: bool = False
     status: str = "Scheduled"
+    recurrence: Literal["weekly"] | None = None
 
 
 class MediaEventSuggestion(BaseModel):

@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -36,7 +36,7 @@ def delivery(monkeypatch):
 async def test_missed_due_minute_delivers_on_recovery_attempt_once(delivery):
     call, _, telegram, cron = delivery
     await asyncio.gather(call(), call())
-    telegram.send_message.assert_awaited_once_with(123, "⏰ sleep")
+    telegram.send_message.assert_awaited_once_with(123, "⏰ sleep", ANY)
     assert main.reminder_delivery_history[(123, 42)][1].status == "Delivered"
     cron.delete_reminder.assert_awaited()
 
@@ -160,7 +160,7 @@ async def test_reschedule_after_failed_delete_rejects_old_callback_and_delivers_
     payload.update(current)
     await call()
     await call()
-    telegram.send_message.assert_awaited_once_with(123, "⏰ sleep")
+    telegram.send_message.assert_awaited_once_with(123, "⏰ sleep", ANY)
     cron.delete_reminder.assert_awaited()
 
 

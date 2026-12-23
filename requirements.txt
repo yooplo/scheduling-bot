@@ -11,3 +11,4 @@ pytest==9.1.1
 pytest-asyncio==1.4.0
 tzdata==2026.3
 uvicorn==0.52.3
+python-dateutil==2.9.0.post0
