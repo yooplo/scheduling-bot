@@ -307,6 +307,16 @@ class CalendarClient:
         ).execute()
         return _to_event(item, self._timezone, existing.calendar_id, existing.calendar_name)
 
+    def series_recurrence(self, existing: CalendarEvent) -> str:
+        item = self._service.events().get(
+            calendarId=existing.calendar_id or self._calendar_id,
+            eventId=existing.recurring_event_id or existing.event_id,
+        ).execute()
+        rules = item.get("recurrence", [])
+        if len(rules) != 1 or not rules[0].startswith("RRULE:"):
+            raise ValueError("Complex recurrence requires a manual calendar edit.")
+        return rules[0]
+
     def update_series(self, event: CalendarEvent, edited: ParsedEdit) -> CalendarEvent:
         """Patch a recurring-event master so the change applies to every occurrence."""
         series_id = event.recurring_event_id or event.event_id

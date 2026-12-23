@@ -18,6 +18,16 @@ class TelegramClient:
         self._base_url = f"https://api.telegram.org/bot{bot_token}"
         self._file_url = f"https://api.telegram.org/file/bot{bot_token}"
 
+    async def check_connection(self) -> bool:
+        """Read-only check of Telegram API and configured webhook."""
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.post(f"{self._base_url}/getWebhookInfo")
+            response.raise_for_status()
+            payload = response.json()
+            info = payload.get("result") or {}
+            return bool(payload.get("ok") and info.get("url")
+                        and not info.get("pending_update_count"))
+
     async def download_file(self, file_id: str, max_bytes: int) -> bytes:
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(f"{self._base_url}/getFile", json={"file_id": file_id})

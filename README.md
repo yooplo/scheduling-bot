@@ -32,8 +32,7 @@ checking your calendar before trying again.
 
 On a timed-event conflict, tap **Suggest times** for up to two later free slots
 within seven days. Suggestions preserve duration and check availability again
-when selected; they do not infer preferred working hours or check every future
-occurrence of a recurring series.
+when selected. Optional per-user hours restrict suggestions; recurring series are checked for a bounded 56-day horizon, not indefinitely.
 
 Send a Telegram voice note, audio file, or JPEG/PNG/WebP image of an invitation
 or appointment. The bot extracts one relevant event, asks for missing details,
@@ -84,6 +83,12 @@ All requests use `USER_TIMEZONE` (normally `Asia/Singapore`).
 | Check reminder delivery status | `/reminder_status` or `reminder status` |
 | List calendars | `/calendars` |
 | Show current local time | `/now` |
+| Daily dashboard | `/today` |
+| Service status | `/status` |
+| Suggest available time | `/suggest 90 minutes tomorrow` |
+| Recurring independent reminder | `remind me every Sunday at 8pm to check the roster` |
+| Common free slots in the authorized group | `when are we both free for two hours this weekend?` |
+| Review multiple future one-off events | `/batch` followed by dated event details, or photo caption `batch` |
 | List the next 7 days | `list`, `upcoming`, or `schedule` |
 | List a specific day | `what are my plans on 19 Aug?` |
 | List the next named weekday | `what are my plans on Monday?` |
@@ -106,7 +111,7 @@ The bot retains events that overlap an upcoming event and offers **Add anyway**,
 
 When adding an event in private chat, the bot remembers incomplete requests and asks for the missing date, time, or duration. For example, `Dentist tomorrow` → `What time?` → `2pm` → `How long?` → `1 hour` creates a 2–3pm appointment. You can answer with several details at once or say `all day` to skip time and duration. Timed events no longer default to one hour. Reply within five minutes of each question; `cancel` or `/cancel` discards the draft. A new explicit `add`/`create`/`put` request or slash command starts fresh, except read-only `/now` and `/calendars`, which preserve the draft. Drafts are lost when the bot restarts.
 
-New-event conflict checks cover the event's requested interval across accessible calendars, even months ahead, including all-day and overnight events. A calendar read failure prevents creation. Recurring additions check their first occurrence rather than every future occurrence.
+New-event conflict checks cover the event's requested interval across accessible calendars, even months ahead, including all-day and overnight events. A calendar read failure prevents creation. Recurring additions and time edits check the first 56 days of occurrences, not indefinitely.
 
 After adding an event, the success reply names the actual calendar and offers **Change date/time**, **Change calendar** and **Delete this event** for five minutes. Change date/time asks for a new date/time, then edits that saved event without creating another or searching by title; `4pm` keeps its duration, while `Tue 20:00-22:00` changes its day and range. The same button accepts a date such as `Tue`, `Tues` or `13 October 2030`; a date-only reply keeps the event's time, duration, overnight span and all-day status. You can include a new time range to change both. Overlaps offer Apply anyway/Cancel. Delete this event asks for confirmation; after a successful one-off deletion, tap **Undo** within five minutes to restore it. Recurring additions instead offer **Change series date/time**, **Change series calendar** and **Delete series**, which affect the whole series; series deletion also requires confirmation and cannot be undone by the bot.
 
@@ -286,7 +291,7 @@ Edits that change an event's time are checked for overlaps at the proposed
 date, including dates beyond the next 30 days. A conflict offers **Apply anyway**
 and **Cancel**; the original event stays unchanged until you decide. The check
 excludes the event being edited. For recurring-series edits, it checks the
-selected occurrence's proposed interval, not every future occurrence.
+proposed occurrences over the first 56 days, not every future occurrence.
 
 When an edit, deletion, or reminder request matches multiple events, tap the
 intended event's button, labelled with its title, date/time, and calendar.
@@ -309,8 +314,7 @@ expire on restart or when replaced by a new message.
 Incoming Telegram messages with the same `update_id` and chat are processed
 once per running process for 24 hours (up to 10,000 IDs). This includes concurrent
 deliveries and attempts that report errors after a possible external write.
-Send a new message to retry after checking the calendar. The protection is lost
-on restart and does not coordinate multiple worker processes.
+Send a new message to retry after checking the calendar. Without the optional durable ledger, protection is lost on restart and does not coordinate multiple worker processes. With it, authenticated message update claims survive restarts for 24 hours.
 
 ## Test
 
@@ -327,13 +331,13 @@ Create an account at [cron-job.org](https://cron-job.org/). Generate `SCHEDULER_
 
 In the cron-job.org Console, open **Settings → API keys**, generate an API key, and store it in Render as `CRON_JOB_API_KEY`. Set `SERVICE_BASE_URL=https://YOUR-SERVICE.onrender.com`. The bot creates an expiring job for every independent reminder, enabling it only after the secured callback body is complete. The requested minute and following five minutes provide delivery opportunities. The `/scheduled/standalone-reminder` callback checks the absolute due time, sends Telegram, and deletes its job. New jobs have the `SchedulingBot reminder v2:` title prefix.
 
-If the first scheduled minute is missed, a later attempt within the five-minute recovery window can deliver the reminder. Repeated sends are suppressed within the running process; restart or ambiguous network failures can still cause duplicates. A reminder's displayed time stays at its original due time. Existing missed jobs are not updated automatically: after deploying this change, remove obsolete jobs and recreate any reminders still needed. Job expiry stops execution but does not remove an undelivered job from the cron-job.org console. Delivery still depends on the scheduler and service being available within the recovery window.
+If the first scheduled minute is missed, a later attempt within the five-minute recovery window can deliver the reminder. Repeated sends are suppressed within the running process. Without configured durable tracking, restart or ambiguous network failures can still cause duplicates; the optional ledger conservatively retains uncertain outcomes instead of resending automatically. A reminder's displayed time stays at its original due time. Existing missed jobs are not updated automatically: after deploying this change, remove obsolete jobs and recreate any reminders still needed. Job expiry stops execution but does not remove an undelivered job from the cron-job.org console. Delivery still depends on the scheduler and service being available within the recovery window.
 
 Add custom or multiple reminders in natural language, for example: `Dentist tomorrow at 2pm, remind me 1 hour before to bring ID and 15 minutes before`.
 For an existing event, say: `Set a reminder one day before IPPT` or `add another reminder for IPPT 15 minutes before to leave now`.
 For an independent reminder, say: `remind me to pay the bill tomorrow at 9am`, `remind me in an hour to call Amelia`, `set me a reminder tonight at 11.50pm to book the court`, or `set a reminder in 15 minutes to shower`.
 
-Independent reminders are not associated with an existing event and create no Google Calendar entry. Each is persisted as an expiring cron-job.org job, delivered through a secured callback, and deleted after delivery. Event-linked reminders remain in private metadata on their corresponding Calendar events. Both types appear together under `reminders`; long lists are split across Telegram messages, and a temporary numbered list enables `remove N`.
+Independent reminders are not associated with an existing event and create no Google Calendar entry. One-time reminders use an expiring cron-job.org job deleted after confirmed delivery; weekly reminders use a continuing schedule and are retained until removed. Event-linked reminders remain in private metadata on their corresponding Calendar events. Both types appear together under `reminders`; long lists are split across Telegram messages, and a temporary numbered list enables `remove N`.
 
 Use `/reminder_status` to see Scheduled, Overdue/retrying, Delivered, Failed,
 Expired, or Disabled status where evidence is available. For example, after
@@ -341,7 +345,7 @@ Expired, or Disabled status where evidence is available. For example, after
 then its observed delivery. Expired means its delivery window ended without
 confirmation; a scheduler failure is not proof that Telegram received nothing.
 Independent delivered/failed observations remain visible for 24 hours in the
-running process and disappear on restart. Calendar sent flags supply event
+running process and disappear on restart; if configured, durable operational records are also shown for up to 9 days. Calendar sent flags supply event
 reminder status. Source outages are labelled, and this read-only status view
 does not make its numbers actionable for reminder removal.
 
@@ -363,3 +367,72 @@ After setting `CRON_JOB_API_KEY` and `SERVICE_BASE_URL`, verify the dynamic flow
 - Group schedule results include Yesterday and Tomorrow buttons to step from the displayed date, Pick date to enter another date, and Change person to view another user's schedule for the same date. Empty results also have these buttons. On upcoming-event lists, day navigation starts from the home timezone's current date when the result was sent; Change person keeps the upcoming view.
 - Each Google token uses only the Calendar scope.
 - Rotate any credential immediately if it is ever committed or pasted into a ticket/chat.
+
+### Reliability and service status
+
+`/status` performs read-only Google Calendar, Telegram webhook/API and
+configured AI model checks, shows when the user's reminder scan last
+completed and distinguishes configured durable delivery tracking from
+in-memory operation. No user events or third-party error details are exposed.
+
+For restart-safe duplicate protection and delivery history, optionally create
+a dedicated Supabase project, run `scripts/scheduler_ledger.sql` once in its
+SQL editor, then set `SCHEDULER_LEDGER_SUPABASE_URL` (the HTTPS Project URL) and
+`SCHEDULER_LEDGER_SUPABASE_KEY` (legacy server-side service_role API JWT, not anon key, never paste in chat) in Render; redeploy
+only after setting both. No credentials are needed in GitHub. Alternatively
+set `SCHEDULER_LEDGER_SQLITE` to a file on a genuinely persistent volume
+(not a free Render instance's ephemeral disk). Existing cron jobs continue
+to work without either option. There is no historical backfill: only subsequent authenticated updates and reminder deliveries are recorded. The ledger stores hashes, user IDs, operational
+timestamps and status, not message text or event titles. It is fail-closed if
+configured but inaccessible.
+
+A claimed or uncertain delivery is not automatically resent: Telegram may
+have accepted the send even if the response was lost. Confirmed HTTP rejection
+can retry. Success is recorded before marking a calendar event sent or removing
+an independent cron job, avoiding duplicates across restart in that case.
+Check uncertain records with `/reminder_status`; manually recreate a reminder
+only if needed. The existing unconfigured mode retains its documented
+in-process retry behavior.
+
+For independent outage alerts, enable failed-run and automatic-disable email
+notifications in the cron-job.org console for both scheduled jobs (use the
+owner's verified address). The repository also includes a scheduled health
+workflow; enable GitHub Actions failure notifications to receive email
+independent of Telegram. Free Render can sleep or exhaust quota, and GitHub
+Actions scheduled runs and email are best-effort; these monitors are not
+an uptime guarantee. No alert subscription or external service is configured
+by deploying this code alone.
+
+### Daily dashboard and reminder convenience
+
+- `/today` shows the selected day's events, free periods of at least one hour and upcoming reminders. Tap Previous day or Next day for a new read-only view (buttons expire after five minutes). Unavailable services are identified; historical reminders are not a complete delivery archive.
+- Delivered reminders include Snooze 5/15/60 min and Done. Snooze schedules a **new independent reminder**, leaving any original event or weekly series unchanged. Done only acknowledges the delivered occurrence. Actions are private, single-use, and expire on restart or after 24 hours.
+- `remind me every Sunday at 8pm to check the roster` creates a weekly independent reminder without a calendar event. The permanent cron-job.org schedule includes a five-minute recovery window each week. `reminders` shows the next weekly occurrence; `update 1 to 9pm` changes its weekly time on the same weekday, and `remove 1` cancels the weekly job. A missed week is not sent outside its recovery window. Provider auto-disable and restart-safe delivery protection still depend on scheduler status and the configured reliability backend.
+- In the authorized private group, `when are we both free for two hours this weekend?` intersects both configured calendars and returns only shared free intervals. Missing calendar data prevents results; private chats cannot use this operation.
+
+## Smart scheduling
+
+Configure optional local-hour ranges per user on Render:
+`TELEGRAM_USER_1_PREFERRED_HOURS=18:00-22:00` and
+`TELEGRAM_USER_1_WORK_HOURS=09:00-18:00` (same keys for user 2).
+Work hours are Monday–Friday; these are examples, not defaults. Each suggested
+slot stays within preferred hours and outside working hours when configured.
+Unconfigured users keep the existing suggestions. Selecting a suggestion rechecks
+calendar conflicts. Recurring changes check up to 56 days from the proposed new
+first occurrence, at most 100 occurrences, and reject unsupported rules rather
+than report false confidence. Complex series with multiple recurrence entries
+(e.g. exclusion dates) should be edited directly in Calendar.
+
+Send `/batch Dentist 12 Jan 2027 2pm-3pm; Drills 13 Jan 2027 6pm-7pm`
+or caption a timetable screenshot `batch`. The dates must be explicit; recurring
+or undated weekly timetables are not inferred. Review the proposed events and
+tap **Add batch** to confirm all, or **Cancel**. Up to ten future, non-overlapping
+one-off events are supported. No changes occur before confirmation (five minutes).
+All target calendars and conflicts are checked before the first write. If a
+write fails, the bot stops and reports confirmed writes; inspect Calendar before
+retrying an uncertain write. Batch creation is not a transaction and cannot undo
+already saved events. Batch reminders and recurring batches are not supported.
+
+Use `/suggest 90 minutes tomorrow` or `suggest a time for 2 hours on Friday`
+for up to three free slots without creating an event. Give a duration explicitly;
+without a day this examines today and the next six days.

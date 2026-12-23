@@ -16,6 +16,7 @@ class CronJobClient:
     TITLE_PREFIX = "SchedulingBot reminder:"
     RECOVERY_TITLE_PREFIX = "SchedulingBot reminder v2:"
     RECOVERY_MINUTES = 5
+    WEEKLY_TITLE_PREFIX = "SchedulingBot weekly:"
 
     def __init__(self, api_key: str, service_base_url: str, scheduler_secret: str, timezone_name: str) -> None:
         self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -23,16 +24,16 @@ class CronJobClient:
         self._scheduler_secret = scheduler_secret
         self._timezone = timezone_name
 
-    async def create_reminder(self, telegram_user_id: int, message: str, due_at: datetime) -> int:
+    async def create_reminder(self, telegram_user_id: int, message: str, due_at: datetime, *, recurrence: str | None = None) -> int:
         due_at = due_at.astimezone(ZoneInfo(self._timezone))
-        job = self._job_payload(telegram_user_id, message, due_at)
+        job = self._job_payload(telegram_user_id, message, due_at, recurrence=recurrence)
         async with httpx.AsyncClient(timeout=20) as client:
             response = await client.put(f"{self.API_URL}/jobs", headers=self._headers, json={"job": job})
             response.raise_for_status()
             job_id = int(response.json()["jobId"])
             extended_data = {
                 **job["extendedData"],
-                "body": json.dumps({"job_id": job_id, "telegram_user_id": telegram_user_id, "message": message, "due_at": due_at.isoformat()}),
+                "body": json.dumps({"job_id": job_id, "telegram_user_id": telegram_user_id, "message": message, "due_at": due_at.isoformat(), **({"recurrence": recurrence} if recurrence else {})}),
             }
             try:
                 response = await client.patch(
@@ -45,7 +46,7 @@ class CronJobClient:
                 raise
         return job_id
 
-    def _job_payload(self, telegram_user_id: int, message: str, due_at: datetime) -> dict:
+    def _job_payload(self, telegram_user_id: int, message: str, due_at: datetime, *, recurrence: str | None = None) -> dict:
         due_at = due_at.astimezone(ZoneInfo(self._timezone))
         attempts = [due_at + timedelta(minutes=offset) for offset in range(self.RECOVERY_MINUTES + 1)]
         schedule = {
@@ -57,7 +58,13 @@ class CronJobClient:
             "months": sorted({at.month for at in attempts}),
             "wdays": [-1],
         }
-        title = f"{self.RECOVERY_TITLE_PREFIX}{telegram_user_id}:{message}"[:128]
+        prefix = self.RECOVERY_TITLE_PREFIX
+        if recurrence == "weekly":
+            prefix = self.WEEKLY_TITLE_PREFIX
+            schedule.update(expiresAt=0, mdays=[-1], months=[-1],
+                            wdays=sorted({(at.weekday() + 1) % 7 for at in attempts}))
+        details = f"{due_at.weekday()},{due_at.hour},{due_at.minute}:" if recurrence == "weekly" else ""
+        title = f"{prefix}{telegram_user_id}:{details}{message}"[:128]
         job = {
             "url": self._callback_url,
             "enabled": False,
@@ -78,7 +85,7 @@ class CronJobClient:
             response = await client.get(f"{self.API_URL}/jobs", headers=self._headers)
             response.raise_for_status()
             jobs = response.json().get("jobs", [])
-        prefixes = (f"{self.RECOVERY_TITLE_PREFIX}{telegram_user_id}:", f"{self.TITLE_PREFIX}{telegram_user_id}:")
+        prefixes = (f"{self.RECOVERY_TITLE_PREFIX}{telegram_user_id}:", f"{self.TITLE_PREFIX}{telegram_user_id}:", f"{self.WEEKLY_TITLE_PREFIX}{telegram_user_id}:")
         reminders: list[ScheduledReminder] = []
         for job in jobs:
             title = job.get("title")
@@ -86,8 +93,19 @@ class CronJobClient:
             if prefix is None or (not job.get("enabled") and not include_history):
                 continue
             schedule = job.get("schedule", {})
+            reminder_message = title[len(prefix):]
             try:
-                if prefix == prefixes[0]:
+                if prefix == prefixes[2]:
+                    slot, reminder_message = reminder_message.split(":", 1)
+                    weekday, hour, minute = map(int, slot.split(","))
+                    if not 0 <= weekday <= 6:
+                        continue
+                    current = datetime.now(ZoneInfo(self._timezone))
+                    due_at = (current + timedelta(days=(weekday-current.weekday()) % 7)).replace(
+                        hour=hour, minute=minute, second=0, microsecond=0)
+                    if due_at <= current:
+                        due_at += timedelta(weeks=1)
+                elif prefix == prefixes[0]:
                     due_at = datetime.strptime(str(schedule["expiresAt"]), "%Y%m%d%H%M%S").replace(tzinfo=ZoneInfo(self._timezone)) - timedelta(minutes=self.RECOVERY_MINUTES)
                     if not include_history and datetime.now(ZoneInfo(self._timezone)) > due_at + timedelta(minutes=self.RECOVERY_MINUTES):
                         continue
@@ -119,14 +137,14 @@ class CronJobClient:
                 elif now >= due_at:
                     status = "Overdue / retrying"
                 reminders.append(ScheduledReminder(
-                    event_id=f"cron:{int(job['jobId'])}", reminder=ReminderSpec(message=title[len(prefix):] or "Reminder"),
-                    due_at=due_at, standalone=True, status=status,
+                    event_id=f"cron:{int(job['jobId'])}", reminder=ReminderSpec(message=(reminder_message or "Reminder")),
+                    due_at=due_at, standalone=True, status=status, recurrence="weekly" if prefix == prefixes[2] else None,
                 ))
             except (KeyError, TypeError, ValueError):
                 continue
         return sorted(reminders, key=lambda item: item.due_at)
 
-    async def is_current_reminder(self, job_id: int, telegram_user_id: int, message: str, due_at: str | None) -> bool:
+    async def is_current_reminder(self, job_id: int, telegram_user_id: int, message: str, due_at: str | None, *, recurrence: str | None = None) -> bool:
         """Reject callbacks queued before a job was changed or deleted."""
         async with httpx.AsyncClient(timeout=20) as client:
             response = await client.get(f"{self.API_URL}/jobs/{job_id}", headers=self._headers)
@@ -137,10 +155,12 @@ class CronJobClient:
             body = json.loads(job["extendedData"]["body"])
             return (
                 job["url"] == self._callback_url
+                and job.get("enabled", True)
                 and body.get("job_id") == job_id
                 and body.get("telegram_user_id") == telegram_user_id
                 and body.get("message") == message
                 and body.get("due_at") == due_at
+                and body.get("recurrence") == recurrence
             )
 
     async def update_reminder(self, job_id: int, telegram_user_id: int, due_at: datetime) -> None:
@@ -154,7 +174,7 @@ class CronJobClient:
             if body.get("telegram_user_id") != telegram_user_id or body.get("job_id") != job_id:
                 raise ValueError("Reminder ownership mismatch")
             message = body["message"]
-            updated = self._job_payload(telegram_user_id, message, due_at)
+            updated = self._job_payload(telegram_user_id, message, due_at, recurrence=body.get("recurrence"))
             response = await client.patch(f"{self.API_URL}/jobs/{job_id}", headers=self._headers, json={"job": {
                 "schedule": updated["schedule"], "title": updated["title"], "enabled": True,
                 "extendedData": {**extended, "body": json.dumps({**body, "due_at": due_at.isoformat()})},

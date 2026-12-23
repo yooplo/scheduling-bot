@@ -160,3 +160,13 @@ async def test_change_from_all_day_to_timed_uses_latest_answer(flow):
     await main.handle_message(123, "make it 4–5pm instead", settings, telegram, calendar, parser)
     created = calendar.create_event.call_args.args[0]
     assert not created.all_day and created.start.hour == 16 and created.end.hour == 17
+
+
+@pytest.mark.asyncio
+async def test_typed_suggest_times_keeps_existing_conflict_flow(flow):
+    warn, _, settings, telegram, calendar, parser = flow
+    await warn()
+    calendar._list_events_between.return_value = []
+    await main.handle_message(123, "suggest times", settings, telegram, calendar, parser)
+    assert len(main.pending_event_conflicts[123].suggestions) == 2
+    calendar.create_event.assert_not_called()

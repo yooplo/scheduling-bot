@@ -1,0 +1,17 @@
+name: Monitor bot runtime
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check public health endpoint
+        env:
+          BOT_SERVICE_URL: ${{ vars.BOT_SERVICE_URL || 'https://telegram-calendar-bot-llui.onrender.com' }}
+        run: |
+          curl --fail --silent --show-error --max-time 90 --retry 1 --retry-delay 10 "${BOT_SERVICE_URL%/}/healthz" | python -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
