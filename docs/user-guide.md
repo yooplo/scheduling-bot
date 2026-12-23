@@ -32,6 +32,26 @@ Weekday names and abbreviations (`Mon` through `Sun`) work with AM/PM or 24-hour
 
 If a weekday and date disagree, the bot asks which date to use before adding the event. For example, `Mon 10 October 2026 8-10pm` asks for clarification because that date is Saturday; reply `Mon` or `12 October 2026` to correct it. The draft retains the other details for five minutes; `/cancel` discards it. Numeric dates use day/month order (`12/10/2026`), while ISO dates (`2026-10-12`) also work. An ambiguous range such as `11-1am` asks you to specify both AM/PM markers.
 
+## Natural conversation
+
+You do not need precise command grammar. Common questions and greetings go
+directly to the right feature without asking for an event date:
+
+- “hello” → friendly greeting
+- “whats my plans for tomorrow” → tomorrow's events
+- “do I have anything on Friday?” → Friday's calendar
+- “am I free at 4pm tomorrow?” → availability at that time
+- “when is my dentist?” → named event lookup
+- “show me my tasks” → tasks
+
+Unfamiliar phrasing uses an AI intent classifier to distinguish questions, chat
+and intended changes. If the AI proposes a new calendar/reminder action from
+ambiguous wording, review its interpretation and choose **Yes, continue** or
+**No**. This is separate from existing conflict/deletion confirmations; the
+bot never treats unsupported questions as appointments. Familiar event phrases
+like “Dentist tomorrow 2–3pm” continue to work normally. If AI is unavailable,
+common read-only requests still work.
+
 ## Conversational follow-ups and media
 
 For five minutes after adding or updating an event, say `make it 4pm`,

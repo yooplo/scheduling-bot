@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from starlette.background import BackgroundTask
 
-from . import daily_ux, conversation_state, user_state, preferences, private_ux, personal, timetable
+from . import daily_ux, conversation_state, user_state, preferences, private_ux, personal, timetable, natural_language as natural
 from .pdf_extract import MAX_BYTES as PDF_LIMIT, extract_pdf
 from .calendar_client import CalendarClient, CalendarMoveError
 from .config import ConfigurationError, Settings, get_settings
@@ -94,6 +94,14 @@ class PendingEventDraft:
     expires_at: float
 
 
+@dataclass
+class PendingIntent:
+    request_text: str
+    token: str
+    expires_at: float
+
+
+pending_intents: dict[int, PendingIntent] = {}
 pending_event_drafts: dict[int, PendingEventDraft] = {}
 pending_media: dict[int, tuple[str, float]] = {}
 standalone_deliveries_in_flight: set[tuple[int, int]] = set()
@@ -265,6 +273,7 @@ async def webhook(request: Request, x_telegram_bot_api_secret_token: str | None 
             "events": (recent_events, ConversationContext),
             "event_list": (recent_event_lists, ConversationContext),
             "batch": (pending_batches, PendingBatch),
+            "intent": (pending_intents, PendingIntent),
         }
         try:
             async with conversation_state.transaction(sender, stores, (("media_request", media_requests),)):
@@ -302,6 +311,22 @@ async def _process_webhook(update, settings, telegram, calendars, parser, cron):
             except Exception:
                 logger.exception("Daily dashboard callback failed")
                 await telegram.send_message(chat_id, "Unable to complete that. Please try again.")
+            return {"ok": True}
+        if callback.get("data", "").startswith("intent:"):
+            if callback.get("message", {}).get("chat", {}).get("type") != "private" or chat_id != sender_id or sender_id not in calendars:
+                await telegram.answer_callback_query(callback.get("id", ""), "Not available here.")
+                return {"ok": True}
+            match = re.fullmatch(r"intent:([a-f0-9]{32}):(yes|no)", callback["data"])
+            pending = pending_intents.get(chat_id)
+            if not match or not pending or pending.token != match[1] or pending.expires_at <= time.monotonic():
+                await telegram.answer_callback_query(callback.get("id", ""), "This suggestion expired or was already used.")
+                return {"ok": True}
+            pending_intents.pop(chat_id, None)
+            await telegram.answer_callback_query(callback.get("id", ""))
+            if match[2] == "yes":
+                await handle_message(chat_id, pending.request_text, settings, telegram, calendars[sender_id], parser, cron)
+            else:
+                await telegram.send_message(chat_id, "No changes made. Tell me what you'd like instead.")
             return {"ok": True}
         if callback.get("data", "").startswith("batch:"):
             if callback.get("message", {}).get("chat", {}).get("type") != "private" or chat_id != sender_id or sender_id not in calendars:
@@ -407,6 +432,7 @@ async def _process_webhook(update, settings, telegram, calendars, parser, cron):
         if chat.get("type") != "private" or chat_id != sender_id:
             return {"ok": True}
         if has_media:
+            pending_intents.pop(chat_id, None)
             pending_batches.pop(chat_id, None)
             batch_requests.pop(chat_id, None)
             conversation_turns.pop(chat_id, None)
@@ -1256,7 +1282,7 @@ async def handle_private_ux_callback(chat_id, callback_id, data, settings, teleg
 
 def _clear_conversation(chat_id):
     for store in (recent_events, recent_event_lists, media_requests, media_previews, pending_media,
-                  pending_batches, batch_requests):
+                  pending_batches, batch_requests, pending_intents):
         store.pop(chat_id, None)
 
 
@@ -1317,10 +1343,12 @@ def _is_reminder_list_request(text: str) -> bool:
 
 def _read_only_request(text):
     lower = _command_text(text).lower().strip()
-    return (_telegram_command(text) in {"now", "calendars"}
-            or _is_calendar_list_request(lower)
+    return (_telegram_command(text) in {"now", "calendars", "reminders", "today", "week", "tasks"}
+            or _is_calendar_list_request(lower) or _is_reminder_list_request(lower)
+            or natural.availability(text) or natural.agenda(text) or bool(natural.lookup(text))
             or any(phrase in lower for phrase in FREE_TIME_PHRASES)
-            or bool(re.match(r"^(?:list|upcoming|schedule|plans|what(?:'s|s| are)|show (?:my |the )?(?:schedule|events))\b", lower)))
+            or (natural.question(text) and _management_action(text) is None
+                and not _is_explicit_add_request(text) and not _is_existing_reminder_request(text)))
 
 
 def _event_reference(text: str) -> str | None:
@@ -1390,6 +1418,22 @@ def _replaces_pending_followup(text: str, action: str) -> bool:
 
 @_conversation_handler()
 async def handle_message(chat_id, text, settings, telegram, calendar, parser, cron=None):
+    pending_intents.pop(chat_id, None)
+    old_draft = pending_event_drafts.get(chat_id)
+    if isinstance(old_draft, PendingEventDraft):
+        original = old_draft.request_text.split("\nUser follow-up:",1)[0]
+        if natural.social(original) or natural.agenda(original) or natural.availability(original) or natural.lookup(original):
+            pending_event_drafts.pop(chat_id, None)
+            media_requests.pop(chat_id, None)
+    # A greeting or acknowledgement never becomes an event or consumes a genuine draft.
+    if reply := natural.social(text):
+        await telegram.send_message(chat_id, reply)
+        return
+    alias = natural.alias(text)
+    if alias:
+        text = alias
+    if natural.schedule_verb(text):
+        text = re.sub(r"^schedule\s+", "add ", _command_text(text), flags=re.I)
     command = _telegram_command(text)
     if command in {"menu", "settings"}:
         _clear_private_ux_conversation(chat_id)
@@ -1856,20 +1900,8 @@ async def _handle_message(chat_id: int, text: str, settings: Settings, telegram:
             chat_id,
             f"⚠️ Delete the entire calendar '{target_calendar.name}' and all of its events? Reply 'confirm delete calendar' within 5 minutes, or 'cancel'.",
         )
-    elif _management_action(lowered) is None and any(phrase in lowered for phrase in FREE_TIME_PHRASES):
-        now = datetime.now(settings.timezone)
-        try:
-            target_day, min_minutes = _availability_request(lowered, settings, now)
-        except ValueError as exc:
-            await telegram.send_message(chat_id, str(exc))
-            return
-        first_day, days = (target_day, 1) if target_day is not None else (now.date(), 7)
-        if target_day is not None:
-            events = await asyncio.to_thread(calendar.list_events_for_day, target_day)
-        else:
-            events = await asyncio.to_thread(calendar.list_events_for_days, first_day, days)
-        if _turn_is_current(chat_id):
-            await telegram.send_message(chat_id, _format_free_slots(events, settings, days, first_day, min_minutes))
+    elif _management_action(lowered) is None and (natural.availability(text) or any(phrase in lowered for phrase in FREE_TIME_PHRASES)):
+        await _show_availability_request(chat_id, lowered, settings, telegram, calendar)
     elif _management_action(lowered) is None and _is_calendar_list_request(lowered):
         calendars = await asyncio.to_thread(calendar.list_calendars)
         await telegram.send_message(chat_id, _format_calendar_list(calendars))
@@ -2004,44 +2036,217 @@ async def _handle_message(chat_id: int, text: str, settings: Settings, telegram:
             await _edit_event(chat_id, text, selected, settings, telegram, calendar, parser)
             return
         await _ask_to_select(chat_id, "edit", text, events, match, telegram)
-    elif re.match(r"^(?:list|show|what's on|whats on|what are my|upcoming|plan|plans|schedule)\b", _command_text(lowered)) and not _is_explicit_add_request(lowered):
-        explicit_day = _date_from_text(lowered, settings)
-        weekday = _upcoming_weekday_from_text(lowered, settings)
-        if "tomorrow" in lowered or "tmr" in lowered or explicit_day or weekday:
-            target = explicit_day or weekday or (datetime.now(settings.timezone).date() + timedelta(days=1))
-            events = await asyncio.to_thread(calendar.list_events_for_day, target)
-            heading = "Tomorrow's events" if not explicit_day and not weekday else f"Events on {target:%a} {target.day} {target:%b}"
-        elif "today" in lowered:
-            target = datetime.now(settings.timezone).date()
-            events = await asyncio.to_thread(calendar.list_events_for_day, target)
-            heading = "Today's events"
+    elif title := natural.lookup(text):
+        await _lookup_named_event(chat_id, title, settings, telegram, calendar)
+    elif natural.agenda(text) and not _is_explicit_add_request(lowered):
+        await _show_agenda_request(chat_id, lowered, settings, telegram, calendar)
+    else:
+        if text.startswith("/"):
+            await telegram.send_message(chat_id, "I don't recognize that command. Try /menu or tell me what you'd like to do.")
+        elif natural.bare_day(text):
+            await telegram.send_message(chat_id, "Do you want to see your plans for that day, or add something to your calendar?")
+        elif natural.clear_event_phrase(text) and (re.search(DATE_HINT_PATTERN + "|" + TIME_HINT_PATTERN, text, re.I) or len(text.split()) <= 3):
+            await _add_event(chat_id, text, settings, telegram, calendar, parser)
         else:
-            events = await asyncio.to_thread(calendar.list_events, 7)
-            heading = "Upcoming events"
+            handled = await _route_natural_intent(chat_id, text, settings, telegram, calendar, parser, cron)
+            if not handled and natural.clear_event_phrase(text) and (len(text.split()) <= 8 or re.search(DATE_HINT_PATTERN + "|" + TIME_HINT_PATTERN, text, re.I)):
+                await _add_event(chat_id, text, settings, telegram, calendar, parser)
+            elif not handled:
+                await telegram.send_message(chat_id, "I’m not sure what you want to do. Ask me about your schedule, free time, or tell me an event or reminder to add.")
+
+
+def _natural_date_text(text):
+    return re.sub(r"\b(?:tmrw|tmr|tomoz)\b", "tomorrow", text.lower())
+
+
+async def _show_availability_request(chat_id, text, settings, telegram, calendar):
+    now=datetime.now(settings.timezone)
+    lowered=daily_ux.normalize_duration(_natural_date_text(text))
+    if "day after tomorrow" in lowered:
+        lowered=lowered.replace("day after tomorrow",(now.date()+timedelta(days=2)).isoformat())
+    if "tonight" in lowered:
+        lowered=lowered.replace("tonight","today")
+    try:
+        target_day,min_minutes=_availability_request(lowered,settings,now)
+        clocks=_clock_range_from_text(lowered)
+    except ValueError as exc:
+        await telegram.send_message(chat_id,str(exc))
+        return
+    # When an actual clock or range is given, answer that question rather than
+    # dumping every free period across the day. Duration is never invented.
+    point=re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",lowered)
+    if point and (not point[3] and point[2] is None) and not clocks:
+        await telegram.send_message(chat_id,"Did you mean AM or PM? For example, 4pm tomorrow.")
+        return
+    if clocks or point:
+        target_day=target_day or now.date()
+        if clocks:
+            start=datetime.combine(target_day,datetime.min.time(),tzinfo=settings.timezone).replace(hour=clocks[0][0],minute=clocks[0][1])
+            end=start.replace(hour=clocks[1][0],minute=clocks[1][1])
+            if end<start:
+                end+=timedelta(days=1)
+            if end==start:
+                await telegram.send_message(chat_id,"Please give an end time after the start time.")
+                return
+            interval=True
+        else:
+            hour,minute=int(point[1]),int(point[2] or 0)
+            if minute>=60 or (point[3] and not 1<=hour<=12) or (not point[3] and hour>=24):
+                await telegram.send_message(chat_id,"That time isn't valid. Could you check it?")
+                return
+            if point[3]:
+                hour=hour%12+(12 if point[3]=="pm" else 0)
+            start=datetime.combine(target_day,datetime.min.time(),tzinfo=settings.timezone).replace(hour=hour,minute=minute)
+            interval=bool(re.search(r"\bfor\s+(?:at least\s+)?\d+\s*(?:hours?|hrs?|minutes?|mins?|h|m)\b",lowered))
+            end=start+timedelta(minutes=min_minutes) if interval else start
+        # Fetch the actual local day(s), including overnight events. Existing
+        # list_events_for_day includes events that carry over from prior days.
+        days=(end.date()-start.date()).days+1
+        events=await asyncio.to_thread(calendar.list_events_for_days,start.date(),days) if days>1 else await asyncio.to_thread(calendar.list_events_for_day,start.date())
         if not _turn_is_current(chat_id):
             return
-        recent_event_lists[chat_id] = ConversationContext(list(events), time.monotonic() + PENDING_TTL_SECONDS)
-        if not events:
-            await telegram.send_message(chat_id, f"No events for {heading.lower().replace(' events', '')}.")
+        conflicts=[e for e in events if e.blocks_time and e.end and
+                   (e.start<end and e.end>start if interval else e.start<=start<e.end)]
+        label=f"{start:%a %d %b} at {_format_clock(start)}"+(f"–{_format_clock(end)}" if interval else "")
+        if conflicts:
+            details="\n".join(f"• {e.title} — {_format_event_range(e)}" for e in conflicts[:8])
+            await telegram.send_message(chat_id,f"You're busy {label}:\n{details}")
         else:
-            token = None
-            for offset in range(0, len(events), 10):
-                chunk = events[offset:offset+10]
-                lines = [_format_event_listing(event, index=index) for index, event in enumerate(chunk, offset+1)]
-                try:
-                    markup, token = await private_ux.listing_markup(chat_id, events, offset, token)
-                except Exception:
-                    markup = {"inline_keyboard": []}
-                    logger.warning("Couldn't store schedule listing buttons")
-                if offset >= 90:
-                    markup = {"inline_keyboard": []}
-                for j, message in enumerate(_chunk_section_message(heading + ":", lines)):
-                    if j == 0 and markup["inline_keyboard"]:
-                        await telegram.send_message(chat_id, message, markup)
-                    else:
-                        await telegram.send_message(chat_id, message)
+            await telegram.send_message(chat_id,f"You're free {label} based on your calendar.")
+        return
+    if target_day is not None:
+        first_day,days=target_day,1
+    elif "weekend" in lowered:
+        first_day=now.date()+timedelta(days=(5-now.weekday())%7)
+        if "next weekend" in lowered:
+            first_day+=timedelta(days=7)
+        elif now.weekday()==6:
+            first_day=now.date()
+        days=1 if first_day.weekday()==6 else 2
+    elif "next week" in lowered:
+        first_day,days=now.date()+timedelta(days=7-now.weekday()),7
     else:
-        await _add_event(chat_id, text, settings, telegram, calendar, parser)
+        first_day,days=now.date(),7
+    if target_day is not None:
+        events=await asyncio.to_thread(calendar.list_events_for_day,target_day)
+    else:
+        events=await asyncio.to_thread(calendar.list_events_for_days,first_day,days)
+    if _turn_is_current(chat_id):
+        await telegram.send_message(chat_id,_format_free_slots(events,settings,days,first_day,min_minutes))
+
+
+async def _show_agenda_request(chat_id, text, settings, telegram, calendar):
+    lowered = _natural_date_text(text)
+    now = datetime.now(settings.timezone)
+    if "day after tomorrow" in lowered:
+        lowered=lowered.replace("day after tomorrow",(now.date()+timedelta(days=2)).isoformat())
+    try:
+        explicit_day = _explicit_schedule_date(lowered, settings, now)
+        weekday = _relative_weekday_date(lowered, now)
+    except ValueError as exc:
+        await telegram.send_message(chat_id, str(exc))
+        return
+    if explicit_day and (question := _weekday_date_question(lowered, settings, now)):
+        await telegram.send_message(chat_id, question)
+        return
+    if explicit_day or weekday or re.search(r"\b(?:tomorrow|today|tonight|yesterday)\b", lowered):
+        target = explicit_day or weekday or (now.date()+timedelta(days=1 if "tomorrow" in lowered else -1 if "yesterday" in lowered else 0))
+        events = await asyncio.to_thread(calendar.list_events_for_day,target)
+        heading = ("Tomorrow's events" if target == now.date()+timedelta(days=1) and not explicit_day and not weekday else
+                   "Today's events" if target == now.date() and not explicit_day and not weekday else
+                   f"Events on {target:%a} {target.day} {target:%b}")
+    elif "weekend" in lowered:
+        saturday = now.date()+timedelta(days=(5-now.weekday())%7)
+        if "next weekend" in lowered:
+            saturday += timedelta(days=7)
+        elif now.weekday()==6:
+            saturday=now.date()-timedelta(days=1)
+        events=await asyncio.to_thread(calendar.list_events_for_days,saturday,2)
+        heading="Weekend events"
+    elif "next week" in lowered:
+        first=now.date()+timedelta(days=7-now.weekday())
+        events=await asyncio.to_thread(calendar.list_events_for_days,first,7)
+        heading="Next week's events"
+    else:
+        events=await asyncio.to_thread(calendar.list_events,7)
+        heading="Upcoming events"
+    if not _turn_is_current(chat_id):
+        return
+    recent_event_lists[chat_id] = ConversationContext(list(events), time.monotonic() + PENDING_TTL_SECONDS)
+    if not events:
+        await telegram.send_message(chat_id, f"No events for {heading.lower().replace(' events', '')}.")
+    else:
+        token = None
+        for offset in range(0, len(events), 10):
+            chunk = events[offset:offset+10]
+            lines = [_format_event_listing(event, index=index) for index, event in enumerate(chunk, offset+1)]
+            try:
+                markup, token = await private_ux.listing_markup(chat_id, events, offset, token)
+            except Exception:
+                markup = {"inline_keyboard": []}
+                logger.warning("Couldn't store schedule listing buttons")
+            if offset >= 90:
+                markup = {"inline_keyboard": []}
+            for j, message in enumerate(_chunk_section_message(heading + ":", lines)):
+                if j == 0 and markup["inline_keyboard"]:
+                    await telegram.send_message(chat_id, message, markup)
+                else:
+                    await telegram.send_message(chat_id, message)
+
+
+async def _lookup_named_event(chat_id,title,settings,telegram,calendar):
+    if not title or len(title)>300:
+        await telegram.send_message(chat_id,"Which event are you looking for?")
+        return
+    events=await asyncio.to_thread(calendar.list_events,30)
+    if not _turn_is_current(chat_id):
+        return
+    needle=re.sub(r"[^a-z0-9]+"," ",title.casefold()).strip()
+    matches=[event for event in events if needle and needle in re.sub(r"[^a-z0-9]+"," ",event.title.casefold()).strip()]
+    if not matches:
+        await telegram.send_message(chat_id,f"I couldn't find an upcoming event called {title} in the next 30 days.")
+        return
+    recent_event_lists[chat_id]=ConversationContext(matches,time.monotonic()+PENDING_TTL_SECONDS)
+    for message in _chunk_section_message("Matching events:",[_format_event_listing(event,index=i) for i,event in enumerate(matches,1)]):
+        await telegram.send_message(chat_id,message)
+
+
+async def _route_natural_intent(chat_id,text,settings,telegram,calendar,parser,cron):
+    classify=getattr(parser,"classify_intent",None)
+    if not callable(classify):
+        return False
+    try:
+        intent=await asyncio.to_thread(classify,text,datetime.now(settings.timezone),settings.user_timezone)
+    except Exception:
+        logger.warning("Natural-language intent interpretation unavailable")
+        return False
+    if not _turn_is_current(chat_id):
+        return True
+    if not isinstance(intent,natural.Intent):
+        return False
+    if intent.confidence!="high" or intent.intent=="unknown":
+        await telegram.send_message(chat_id,"I’m not quite sure what you mean. Do you want to check your schedule, find free time, or add something?")
+        return True
+    if intent.intent=="agenda" and intent.query and natural.agenda(intent.query):
+        await _show_agenda_request(chat_id,intent.query,settings,telegram,calendar)
+    elif intent.intent=="availability" and intent.query and natural.availability(intent.query):
+        await _handle_message(chat_id,intent.query,settings,telegram,calendar,parser,cron)
+    elif intent.intent=="lookup" and intent.query:
+        await _lookup_named_event(chat_id,intent.query,settings,telegram,calendar)
+    elif intent.intent=="tasks":
+        await personal.handle(chat_id,"/tasks",settings,telegram,calendar)
+    elif intent.intent in {"now","calendars","reminders","help"}:
+        await _handle_message(chat_id,"/"+intent.intent,settings,telegram,calendar,parser,cron)
+    elif intent.intent=="chat":
+        await telegram.send_message(chat_id,"I'm here to help with your schedule, tasks and reminders. What would you like to plan?")
+    elif intent.intent=="propose" and natural.allowed_proposal(intent.query):
+        token=uuid4().hex
+        pending_intents[chat_id]=PendingIntent(intent.query,token,time.monotonic()+PENDING_TTL_SECONDS)
+        await telegram.send_message(chat_id,"Did I understand you correctly?\n"+intent.query+"\nNothing has changed yet.",
+            {"inline_keyboard":[[{"text":"Yes, continue","callback_data":f"intent:{token}:yes"},{"text":"No","callback_data":f"intent:{token}:no"}]]})
+    else:
+        await telegram.send_message(chat_id,"I’m not sure I understood. Try a different way of asking, or open /menu.")
+    return True
 
 
 async def _add_event(chat_id, text, settings, telegram, calendar, parser, now=None):
@@ -2843,7 +3048,7 @@ def _clean_calendar_name(name: str) -> str | None:
 
 
 def _is_explicit_add_request(text: str) -> bool:
-    return bool(re.match(r"^(?:add|create|put)\b", text))
+    return bool(re.match(r"^(?:add|create|put)\b", _command_text(text), flags=re.I))
 
 
 def _has_explicit_event_time(text: str) -> bool:
@@ -3272,7 +3477,7 @@ HELP_TOPICS = {
         "/reminder_status — delivery history\n/status — service availability\n"
         "Late catch-up is bounded; uncertain sends are not automatically repeated."),
     "availability": ("Availability", "🕒 Find time\n\n"
-        "• when am I free tmr?\n"
+        "• am I free at 4pm tomorrow?\n"
         "• when am I free Friday for 30 minutes?\n"
         "• find free time this week\n"
         "• /suggest 90 minutes tomorrow\n\n"
@@ -3311,7 +3516,7 @@ HELP_TOPICS = {
 
 async def _send_help(chat_id, telegram, topic="menu"):
     if topic == "menu":
-        text = "What would you like to do? Choose a category for example messages.\n\n/menu — interactive dashboard\n/today — events, free slots and reminders\n/week — week overview\n/tasks — task list\n/now — local date, time, timezone\nSend a photo or voice note for an event preview.\nTap a topic below for examples."
+        text = "What would you like to do? Choose a category for example messages.\n\n/menu — interactive dashboard\n/today — events, free slots and reminders\n/week — week overview\n/tasks — task list\n/now — local date, time, timezone\nSend a photo or voice note for an event preview.\nTap a topic below for examples. Natural questions work too; I'll ask before acting on an unfamiliar request."
         choices = [{"text": title, "callback_data": f"help:{key}"} for key, (title, _) in HELP_TOPICS.items()]
         buttons = [choices[i:i+2] for i in range(0, len(choices), 2)]
     else:

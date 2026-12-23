@@ -13,7 +13,7 @@
 2. **Groq key**
    - Create an account and API key in the [Groq Console](https://console.groq.com/keys).
    - Store it as `GROQ_API_KEY`. Groq's free tier is sufficient for a personal calendar bot, subject to its rate limits.
-   - `GROQ_MODEL` defaults to `openai/gpt-oss-20b`.
+   - `GROQ_MODEL` defaults to `openai/gpt-oss-20b`. Optional `GROQ_INTENT_MODEL` selects a separate text model for unfamiliar requests (e.g. `openai/gpt-oss-120b`); unset uses the existing model. Verify project model access and quotas before switching. Common read-only routing is local.
 
 3. **Google Calendar OAuth credentials**
    - In [Google Cloud Console](https://console.cloud.google.com/), create a project, enable **Google Calendar API**, and configure the OAuth consent screen. For a personal app, add your Google account as a test user while configuring it. An External app left in **Testing** receives Calendar refresh tokens that expire after seven days; move the consent screen to **In production** before relying on the deployed bot long-term.
