@@ -17,7 +17,7 @@ def test_standalone_reminder_job_calls_secured_callback_at_due_minute():
     assert job["requestMethod"] == 1
     assert job["schedule"] == {
         "timezone": "Asia/Singapore",
-        "expiresAt": 20260820092000,
+        "expiresAt": 20260821091500,
         "hours": [9], "mdays": [20], "minutes": [15, 16, 17, 18, 19, 20], "months": [8], "wdays": [-1],
     }
     assert job["extendedData"]["headers"]["Authorization"] == "Bearer scheduler-secret"
@@ -27,7 +27,7 @@ def test_cron_job_title_is_scoped_to_the_telegram_user():
     client = CronJobClient("api-key", "https://bot.example.com", "secret", "Asia/Singapore")
     job = client._job_payload(987, "pay bill", datetime.fromisoformat("2026-08-20T09:15:00+08:00"))
 
-    assert job["title"] == "SchedulingBot reminder v2:987:pay bill"
+    assert job["title"] == "SchedulingBot reminder v3:987:pay bill"
     assert job["enabled"] is False
 
 
@@ -41,7 +41,7 @@ def test_recovery_schedule_covers_midnight_and_year_boundary():
         at = due + timedelta(minutes=offset)
         assert at.minute in schedule["minutes"] and at.hour in schedule["hours"]
         assert at.day in schedule["mdays"] and at.month in schedule["months"]
-    assert schedule["expiresAt"] == 20310101000330
+    assert schedule["expiresAt"] == 20310101235830
 
 
 @pytest.mark.asyncio
@@ -228,3 +228,24 @@ async def test_callback_lookup_missing_job_or_api_failure(monkeypatch, status):
     else:
         with pytest.raises(httpx.HTTPStatusError):
             await client.is_current_reminder(42, 987, "sleep", None)
+
+@pytest.mark.asyncio
+async def test_verified_removal_snapshot_preserves_full_reminder_message(monkeypatch):
+    import json
+    import httpx
+    from app.models import ReminderSpec, ScheduledReminder
+    client = CronJobClient("key", "https://bot.example.com", "secret", "Asia/Singapore")
+    due = datetime.fromisoformat("2030-09-11T21:43:00+08:00")
+    message = "A" * 300 + " bring ID"
+    job = client._job_payload(987, message, due)
+    job["enabled"] = True
+    job["extendedData"]["body"] = json.dumps({"job_id":42,"telegram_user_id":987,"message":message,"due_at":due.isoformat()})
+    summary = job["title"].removeprefix("SchedulingBot reminder v3:987:")
+    original = httpx.AsyncClient
+    monkeypatch.setattr("app.cron_client.httpx.AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(lambda req: httpx.Response(200,json={"jobDetails":job})),**kwargs))
+    listed = ScheduledReminder(event_id="cron:42",reminder=ReminderSpec(message=summary),due_at=due,standalone=True)
+    snapshot = await client.verified_removal_snapshot(987,listed)
+    assert snapshot.reminder.message == message
+    assert await client.verified_removal_snapshot(988,listed) is None
+    assert await client.verified_removal_snapshot(987,listed.model_copy(update={"due_at":due.replace(hour=22)})) is None

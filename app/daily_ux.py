@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+
+from . import user_state
 from uuid import uuid4
 
 # Short-lived controls deliberately disappear on service restart.
@@ -32,10 +34,39 @@ def reminder_buttons(chat_id, message):
     ]}
 
 
+async def durable_reminder_buttons(chat_id, message):
+    markup = reminder_buttons(chat_id, message)
+    if not user_state.enabled():
+        return markup
+    key = markup["inline_keyboard"][1][0]["callback_data"].split(":")[1]
+    try:
+        await user_state.write(chat_id, "reminder_action", key, message, ttl=86400)
+    except Exception:
+        reminder_actions.pop(key, None)
+        return None  # Do not block delivery of the reminder itself.
+    reminder_actions.pop(key, None)
+    return markup
+
+
 async def reminder_callback(chat_id, callback_id, data, telegram, settings, cron):
     parts = data.split(":")
-    action = reminder_actions.get(parts[1]) if len(parts) == 3 else None
-    if not action or action[0] != chat_id or action[2] <= time.monotonic() or parts[2] not in {"5", "15", "60", "done"}:
+    valid = len(parts) == 3 and parts[2] in {"5", "15", "60", "done"}
+    if not valid:
+        await telegram.answer_callback_query(callback_id, "This reminder action has expired.")
+        return
+    if user_state.enabled():
+        if parts[2] != "done" and not cron:
+            await telegram.answer_callback_query(callback_id, "Independent reminders are unavailable.")
+            return
+        try:
+            message = await user_state.consume(chat_id, "reminder_action", parts[1])
+        except Exception:
+            await telegram.answer_callback_query(callback_id, "Reminder controls are unavailable. Try again later.")
+            return
+        action = (chat_id, message, float("inf")) if isinstance(message, str) else None
+    else:
+        action = reminder_actions.get(parts[1])
+    if not action or action[0] != chat_id or action[2] <= time.monotonic():
         await telegram.answer_callback_query(callback_id, "This reminder action has expired.")
         return
     if parts[2] != "done" and not cron:
@@ -89,6 +120,14 @@ async def dashboard(chat_id, day, settings, telegram, calendar, cron, event_line
     text = "\n\n".join(sections)
     if len(text.encode("utf-16-le")) // 2 > 3900:
         text = text[:1800] + "\n… More details in schedule/reminders."
+    if user_state.enabled():
+        try:
+            await user_state.write(chat_id, "dashboard_action", key, day.isoformat(), ttl=300)
+        except Exception:
+            dashboard_actions.pop(key, None)
+            await telegram.send_message(chat_id, text + "\nNavigation unavailable; use /today.")
+            return
+        dashboard_actions.pop(key, None)
     await telegram.send_message(chat_id, text, {"inline_keyboard": [[
         {"text": "← Previous day", "callback_data": f"dux:{key}:-1"},
         {"text": "Next day →", "callback_data": f"dux:{key}:1"},
@@ -102,6 +141,18 @@ def dashboard_day(chat_id, data):
         return None
     dashboard_actions.pop(parts[1], None)
     return action[1] + timedelta(days=int(parts[2]))
+
+
+async def durable_dashboard_day(chat_id, data):
+    if not user_state.enabled():
+        return dashboard_day(chat_id, data)
+    parts = data.split(":")
+    if len(parts) != 3 or parts[2] not in {"-1", "1"}:
+        return None
+    raw = await user_state.consume(chat_id, "dashboard_action", parts[1])
+    if not isinstance(raw, str):
+        return None
+    return date.fromisoformat(raw) + timedelta(days=int(parts[2]))
 
 
 def is_shared_free_request(text):

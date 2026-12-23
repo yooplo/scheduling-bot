@@ -14,6 +14,7 @@ from googleapiclient.http import HttpRequest
 
 from .config import CalendarAccount, Settings
 from .models import CalendarEvent, CalendarInfo, ParsedEdit, ParsedEvent, ReminderSpec, ScheduledReminder
+from .reminder_recovery import event_expired
 
 CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar"
 REMINDER_CALENDAR_NAME = "Telegram Reminders"
@@ -192,13 +193,21 @@ class CalendarClient:
         return sorted([event for event in events if (include_internal or not event.is_standalone_reminder) and (event.end is None or event.end > start)], key=lambda event: event.start)
 
     def delete_event(self, event: CalendarEvent) -> None:
-        self._service.events().delete(calendarId=event.calendar_id or self._calendar_id, eventId=event.event_id).execute()
+        request = self._service.events().delete(calendarId=event.calendar_id or self._calendar_id, eventId=event.event_id)
+        if event.etag:
+            request.headers["If-Match"] = event.etag
+        request.execute()
 
     def delete_event_with_undo(self, event: CalendarEvent) -> dict[str, object]:
         calendar_id = event.calendar_id or self._calendar_id
         events = self._service.events()
         resource = events.get(calendarId=calendar_id, eventId=event.event_id).execute()
-        events.delete(calendarId=calendar_id, eventId=event.event_id).execute()
+        if event.etag and resource.get("etag") != event.etag:
+            raise ValueError("The event changed. List events again before deleting.")
+        request = events.delete(calendarId=calendar_id, eventId=event.event_id)
+        if event.etag:
+            request.headers["If-Match"] = event.etag
+        request.execute()
         return resource
 
     def restore_deleted_event(
@@ -232,8 +241,12 @@ class CalendarClient:
                 if reminder.sent and not include_sent:
                     continue
                 due_at = event.start if event.is_standalone_reminder else event.start - timedelta(minutes=reminder.minutes_before or 0)
-                reminders.append(ScheduledReminder(event_id=event.event_id, calendar_id=event.calendar_id, reminder=reminder, due_at=due_at, event_title=None if event.is_standalone_reminder else event.title, standalone=event.is_standalone_reminder,
-                    status="Delivered" if reminder.sent else "Overdue" if due_at < now else "Scheduled"))
+                scheduled = ScheduledReminder(event_id=event.event_id, calendar_id=event.calendar_id, reminder=reminder, due_at=due_at, event_title=None if event.is_standalone_reminder else event.title,
+                    event_end=event.end, standalone=event.is_standalone_reminder,
+                    status="Delivered" if reminder.sent else "Overdue" if due_at < now else "Scheduled")
+                if not reminder.sent and event_expired(scheduled, now):
+                    scheduled.status = "Expired (not eligible for delayed delivery)"
+                reminders.append(scheduled)
         return sorted(reminders, key=lambda reminder: reminder.due_at)
 
     def list_standalone_reminder_events(self, days_ahead: int = 30) -> list[CalendarEvent]:
@@ -243,6 +256,34 @@ class CalendarClient:
     def due_reminders(self) -> list[ScheduledReminder]:
         now = datetime.now(timezone.utc)
         return [reminder for reminder in self.list_reminders(8) if reminder.due_at <= now]
+
+    def current_reminder_matches(self, reminder: ScheduledReminder) -> bool:
+        """Check a delayed reminder against the current Google event, not a stale scan."""
+        from googleapiclient.errors import HttpError
+
+        try:
+            item = self._service.events().get(calendarId=reminder.calendar_id or self._calendar_id,
+                                              eventId=reminder.event_id).execute()
+        except HttpError as exc:
+            if exc.resp.status in (404, 410):
+                return False
+            raise
+        if item.get("status") == "cancelled":
+            return False
+        event = _to_event(item, self._timezone, reminder.calendar_id)
+        if event.is_standalone_reminder != reminder.standalone:
+            return False
+        if reminder.event_title is not None and not reminder.reminder.message and reminder.event_title != event.title:
+            return False
+        if not event.is_standalone_reminder and event.end and event.end <= datetime.now(timezone.utc):
+            return False
+        for current in event.reminders:
+            if current.reminder_id != reminder.reminder.reminder_id or current.sent:
+                continue
+            due = event.start if event.is_standalone_reminder else event.start - timedelta(minutes=current.minutes_before or 0)
+            return (due == reminder.due_at and current.message == reminder.reminder.message
+                    and current.minutes_before == reminder.reminder.minutes_before)
+        return False
 
     def mark_reminder_sent(self, event_id: str, reminder_id: str, calendar_id: str | None = None) -> None:
         target_calendar_id = calendar_id or self._calendar_id
@@ -302,10 +343,89 @@ class CalendarClient:
             "location": event.location or "",
             **self._event_time_body(event.start, event.end, event.all_day),
         }
-        item = self._service.events().patch(
+        request = self._service.events().patch(
             calendarId=existing.calendar_id or self._calendar_id, eventId=existing.event_id, body=body
-        ).execute()
+        )
+        if existing.etag:
+            request.headers["If-Match"] = existing.etag
+        item = request.execute()
         return _to_event(item, self._timezone, existing.calendar_id, existing.calendar_name)
+
+    def remove_scheduled_reminder_checked(self, removed: ScheduledReminder) -> bool:
+        """Delete only the displayed reminder if its event revision is still current."""
+        target_id = removed.calendar_id or self._calendar_id
+        item = self._service.events().get(calendarId=target_id, eventId=removed.event_id).execute()
+        if item.get("status") == "cancelled" or not item.get("etag"):
+            return False
+        event = _to_event(item, self._timezone, target_id)
+        current = next((r for r in event.reminders if r.reminder_id == removed.reminder.reminder_id), None)
+        if not current or current.sent or current != removed.reminder or current.minutes_before is None:
+            return False
+        if event.start - timedelta(minutes=current.minutes_before) != removed.due_at:
+            return False
+        private = item.get("extendedProperties", {}).get("private", {})
+        reminders = [r for r in event.reminders if r.reminder_id != current.reminder_id]
+        # A null value explicitly clears this extended property in Google's PATCH API.
+        private["telegram_reminders"] = _serialize_reminders(reminders) if reminders else None
+        private["telegram_reminder_minutes"] = None
+        private["telegram_reminder_sent"] = None
+        request = self._service.events().patch(calendarId=target_id, eventId=removed.event_id,
+                                                body={"extendedProperties": {"private": private}})
+        request.headers["If-Match"] = item["etag"]
+        request.execute()
+        return True
+
+    def read_writable_event(self, event: CalendarEvent) -> CalendarEvent | None:
+        target_id = event.calendar_id or self._calendar_id
+        target = next((item for item in self.list_calendars()
+                       if item.calendar_id == target_id or (target_id == "primary" and item.primary)), None)
+        if target is None or target.access_role not in {"owner", "writer"}:
+            return None
+        item = self._service.events().get(calendarId=target_id, eventId=event.event_id).execute()
+        if item.get("status") == "cancelled":
+            return None
+        return _to_event(item, self._timezone, target_id, target.name)
+
+    def restore_edit(self, current: CalendarEvent, previous: CalendarEvent) -> CalendarEvent:
+        if not current.etag or previous.end is None or current.recurring_event_id or previous.recurring_event_id:
+            raise ValueError("No safe revision to restore.")
+        body = {"summary": previous.title, "location": previous.location or "",
+                **self._event_time_body(previous.start, previous.end, previous.all_day)}
+        request = self._service.events().patch(calendarId=current.calendar_id or self._calendar_id,
+                                                eventId=current.event_id, body=body)
+        request.headers["If-Match"] = current.etag
+        item = request.execute()
+        return _to_event(item, self._timezone, current.calendar_id, current.calendar_name)
+
+    def restore_removed_reminder(self, removed: ScheduledReminder) -> None:
+        target_id = removed.calendar_id or self._calendar_id
+        target = next((item for item in self.list_calendars()
+                       if item.calendar_id == target_id or (target_id == "primary" and item.primary)), None)
+        if target is None or target.access_role not in {"owner", "writer"}:
+            raise ValueError("The calendar is no longer writable.")
+        item = self._service.events().get(calendarId=target_id, eventId=removed.event_id).execute()
+        if item.get("status") == "cancelled" or not item.get("etag"):
+            raise ValueError("The original event no longer has a safe revision.")
+        event = _to_event(item, self._timezone, target_id, target.name)
+        if event.is_standalone_reminder or removed.reminder.sent or removed.reminder.minutes_before is None:
+            raise ValueError("This reminder cannot be safely restored.")
+        due_at = event.start - timedelta(minutes=removed.reminder.minutes_before)
+        if due_at != removed.due_at or due_at <= datetime.now(timezone.utc) + timedelta(minutes=1):
+            raise ValueError("The event or original reminder time has changed.")
+        private = item.get("extendedProperties", {}).get("private", {})
+        reminders = _reminders_from_properties(private)
+        if any(r.reminder_id == removed.reminder.reminder_id or
+               (r.minutes_before, r.message) == (removed.reminder.minutes_before, removed.reminder.message)
+               for r in reminders):
+            raise ValueError("An equivalent reminder already exists.")
+        reminders.append(removed.reminder)
+        private["telegram_reminders"] = _serialize_reminders(reminders)
+        private["telegram_reminder_minutes"] = None
+        private["telegram_reminder_sent"] = None
+        request = self._service.events().patch(calendarId=target_id, eventId=removed.event_id,
+                                                body={"extendedProperties": {"private": private}})
+        request.headers["If-Match"] = item["etag"]
+        request.execute()
 
     def series_recurrence(self, existing: CalendarEvent) -> str:
         item = self._service.events().get(
@@ -363,7 +483,7 @@ def _to_event(item: dict, timezone_name: str = "UTC", calendar_id: str | None = 
     is_standalone = properties.get("telegram_reminder_type") == "standalone"
     title = reminders[0].message if is_standalone and reminders and reminders[0].message else item.get("summary") or "(untitled)"
     return CalendarEvent(
-        event_id=item["id"], title=title,
+        event_id=item["id"], title=title, etag=item.get("etag"),
         start=parse(start),
         end=parse(end),
         location=item.get("location"),
@@ -375,6 +495,7 @@ def _to_event(item: dict, timezone_name: str = "UTC", calendar_id: str | None = 
         calendar_id=calendar_id,
         calendar_name=calendar_name,
         all_day=all_day,
+        transparency="transparent" if item.get("transparency") == "transparent" else "opaque",
     )
 
 

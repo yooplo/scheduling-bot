@@ -18,7 +18,7 @@ async def test_private_help_menu_clears_pending_choices_without_external_operati
             store[123] = object()
         await main.handle_message(123, command, SimpleNamespace(), telegram, calendar, parser)
         buttons = telegram.send_message.call_args.args[2]["inline_keyboard"]
-        assert [row[0]["text"] for row in buttons] == ["Events", "Reminders", "Availability", "Calendars"]
+        assert [button["text"] for row in buttons for button in row] == ["Events", "Manage events", "Reminders", "Availability", "Calendars", "Settings", "Planning & tasks", "Import"]
         assert all(123 not in store for store in stores)
         assert not calendar.mock_calls and not parser.mock_calls
     finally:
@@ -27,7 +27,7 @@ async def test_private_help_menu_clears_pending_choices_without_external_operati
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("topic", ["menu", "events", "reminders", "availability", "calendars", "unknown"])
+@pytest.mark.parametrize("topic", ["menu", "events", "manage", "reminders", "availability", "calendars", "settings", "assistant", "import", "unknown"])
 async def test_help_callback_shows_examples_and_back_without_changing_state(monkeypatch, topic):
     telegram, calendar, parser = AsyncMock(), Mock(), Mock()
     settings = SimpleNamespace(telegram_webhook_secret="secret")
@@ -51,12 +51,17 @@ async def test_help_callback_shows_examples_and_back_without_changing_state(monk
                 assert "Add Drills at TSA@JK on Monday 8-10pm" in text
                 assert "including today" in text
                 assert "'next Monday' on Monday means one week later" in text
-                assert "move Drills to Tue 20:00-22:00" in text
                 assert "weekday and date disagree" in text
                 assert "months ahead" in text
                 assert "'11pm-1am' or '23:00-01:00'" in text
                 assert "Recurring events check conflicts for the next 56 days" in text
+            if topic == "manage":
+                assert "move Drills to Tue 20:00-22:00" in text
                 assert "Change date/time, Change calendar and Delete this event buttons work for 5 minutes" in text
+            if topic == "import":
+                assert "timetable" in text and "text PDF" in text
+            if topic == "availability":
+                assert "marked Free do not block" in text
             if topic != "menu":
                 assert markup == {"inline_keyboard":[[{"text":"Back","callback_data":"help:menu"}]]}
                 assert "\n\n" in text

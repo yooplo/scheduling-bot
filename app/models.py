@@ -75,6 +75,7 @@ class DeleteMatch(BaseModel):
 
 
 class CalendarEvent(BaseModel):
+    etag: str | None = None
     event_id: str
     title: str
     start: datetime
@@ -88,6 +89,11 @@ class CalendarEvent(BaseModel):
     calendar_id: str | None = None
     calendar_name: str | None = None
     all_day: bool = False
+    transparency: Literal["opaque", "transparent"] = "opaque"
+
+    @property
+    def blocks_time(self) -> bool:
+        return self.transparency != "transparent" and not self.is_standalone_reminder
 
 
 class CalendarInfo(BaseModel):
@@ -104,6 +110,7 @@ class ScheduledReminder(BaseModel):
     reminder: ReminderSpec
     due_at: datetime
     event_title: str | None = None
+    event_end: datetime | None = None
     standalone: bool = False
     status: str = "Scheduled"
     recurrence: Literal["weekly"] | None = None

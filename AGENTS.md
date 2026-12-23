@@ -6,7 +6,7 @@ instructions when they change the scope or behavior described here.
 ## Spec-driven workflow
 
 The product contract is [spec/telegram-calendar-bot-spec.md](spec/telegram-calendar-bot-spec.md).
-[README.md](README.md) provides user examples, setup, and operational guidance.
+[README.md](README.md) is the quick overview; [user guide](docs/user-guide.md) and [deployment guide](docs/deployment.md) provide examples and operational guidance.
 
 1. Read the relevant spec sections before changing behavior. Trace the affected
    implementation, its callers, and existing tests. Check `git status --short`

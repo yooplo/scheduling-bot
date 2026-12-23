@@ -1,5 +1,17 @@
 # Spec: Telegram → Google Calendar Bot
 
+## Current extensions
+
+The following contracts define the second upgrade and supersede older
+in-memory-only or five-minute-only assumptions where stated:
+
+- [Availability accuracy and missed reminder recovery](phase1-accuracy-recovery.md)
+- [Durable private state](phase1-persistent-state.md)
+- [Telegram interface and preferences](phase2-ux-settings.md)
+- [Personal assistant, tasks and import](phase3-personal-assistant.md)
+
+[User guide](../docs/user-guide.md) · [Deployment and operations](../docs/deployment.md)
+
 ## 1. Overview
 
 A private Telegram bot that lets one or two preconfigured users manage their own Google Calendar account using natural-language messages and slash commands. It creates, lists, edits, and deletes events and secondary calendars; handles weekly recurrence and multiple calendars; reports availability; and delivers independent or event-linked Telegram reminders.
@@ -22,7 +34,7 @@ Deterministic routing handles commands, common reminder forms, calendar manageme
 
 **Non-goals (v1)**
 - Open registration, dynamic account linking, or more than two configured users
-- Attendee invitations, arbitrary recurrence rules, and general undo (only a recently deleted one-off event can be restored with a five-minute bot shortcut)
+- Attendee invitations, arbitrary recurrence rules, and general undo (supported one-off edits/deletions and eligible numbered future reminder removals have a five-minute shortcut)
 
 ## 3. Architecture
 
@@ -36,6 +48,7 @@ Deterministic routing handles commands, common reminder forms, calendar manageme
 | Calendar | Google Calendar API v3, OAuth 2.0 | Calendar and multi-calendar event CRUD, calendar colours, reminder metadata, and availability data |
 | Hosting | Render free web service | Public HTTPS runtime and GitHub deployment |
 | External scheduler | cron-job.org | Event-reminder polling, daily agenda delivery, and one-time independent reminder jobs |
+| Private state | Supabase RPC / SQLite | User-owned preferences/tasks, expiring conversation controls, content-free delivery ledger |
 | Testing | pytest and pytest-asyncio | Parser, routing, dependency initialization, Calendar/cron clients, confirmation flows, and formatting tests |
 
 ### 3.2 Scheduled Notifications
@@ -281,11 +294,11 @@ The implemented router uses keyword/phrase checks and command parsers before inv
 8. Resolve the requested calendar or configured default to its actual name/ID and verify write permission before creation. Missing or inaccessible defaults prevent a write. Call `calendar_client.create_event(parsed_event)` using Google `date` fields for all-day events or `dateTime` fields for timed events
 9. Reply with the actual calendar name (including the configured default) and created event range; native all-day events are labelled `All day`. Offer Change date/time, Change calendar and Delete this event buttons for the saved event for five minutes.
 
-Successful private-chat additions, including Add anyway, retain the returned event ID and calendar ID in the existing in-memory pending-action store with a unique token and five-minute expiry. Only the latest successful addition, update or calendar move's shortcuts are active. Any new message dismisses unused shortcuts and follows normal routing; Cancel or `/cancel` dismisses them without deleting the event. `/start`, `/help`, replacement choices and restart invalidate them. Callbacks require the configured user's own private chat, validate action/token/expiry, and consume the choice before awaiting external calls. Stale or repeated callbacks cannot act on a newer request or write twice.
+Successful private-chat additions, including Add anyway, retain the returned event ID and calendar ID in the existing pending-action store (durable when configured) with a unique token and five-minute expiry. Only the latest successful addition, update or calendar move's shortcuts are active. Any new message dismisses unused shortcuts and follows normal routing; Cancel or `/cancel` dismisses them without deleting the event. `/start`, `/help`, replacement choices invalidate them; restart invalidates them only without durable state. Callbacks require the configured user's own private chat, validate action/token/expiry, and consume the choice before awaiting external calls. Stale or repeated callbacks cannot act on a newer request or write twice.
 
 - **Delete this event** deletes the saved event directly without fuzzy matching or another confirmation. A failure consumes the shortcut; the user must inspect the calendar and issue a fresh delete request.
-- **Change date/time** consumes the buttons and asks for a new date/time, identifying the saved event. The next non-command reply within five minutes edits that same event using the existing edit parser, local scheduling corrections and conflict checks. A clock-only answer preserves duration; patching preserves calendar and event reminder metadata. This never creates a second event. `cancel` or `/cancel` leaves the saved event unchanged. New slash commands, explicit add/create/put requests, or a recognized new independent-reminder request replace the prompt. Expiry or restart requires a fresh edit request. The answer is consumed before parsing/writing; an invalid answer or a service failure requires a fresh full edit request, following the existing edit clarification behavior. The same prompt accepts a date, for example `13 October 2030` or `Tue`. A date-only reply preserves the saved local start/end clock times, duration, overnight span and all-day status. A supplied time/range or explicit all-day change can also change those details. Simple dates are resolved locally; qualified dates retain parser-managed resolution. Authorization, consumption, conflict confirmation, expiry, cancellation and replacement follow the same edit flow.
-- **Change calendar** offers writable calendars other than the current calendar, plus Cancel. The picker uses a fresh token and five-minute expiry; new messages, cancellation and restart dismiss it. Destination selection consumes the token before writing and rechecks source/destination permissions. Once submitted, cancellation cannot undo an in-flight move; completion must not replace a newer request. Calendar-list failures dismiss the picker and leave the event unchanged. Google's native event move preserves dates, duration, all-day boundaries and recurrence without recreating the event. Fresh private reminder metadata, including sent markers, is restored if needed; a restoration failure explicitly reports that the event moved but reminder preservation failed. Other service failures consume the choice and ask the user to inspect their calendars before retrying. A successful move displays the destination calendar and renews the saved-event shortcuts with the returned event/calendar IDs. No additional conflict check is needed because the interval is unchanged.
+- **Change date/time** consumes the buttons and asks for a new date/time, identifying the saved event. The next non-command reply within five minutes edits that same event using the existing edit parser, local scheduling corrections and conflict checks. A clock-only answer preserves duration; patching preserves calendar and event reminder metadata. This never creates a second event. `cancel` or `/cancel` leaves the saved event unchanged. New slash commands, explicit add/create/put requests, or a recognized new independent-reminder request replace the prompt. Expiry (or restart without durable state) requires a fresh edit request. The answer is consumed before parsing/writing; an invalid answer or a service failure requires a fresh full edit request, following the existing edit clarification behavior. The same prompt accepts a date, for example `13 October 2030` or `Tue`. A date-only reply preserves the saved local start/end clock times, duration, overnight span and all-day status. A supplied time/range or explicit all-day change can also change those details. Simple dates are resolved locally; qualified dates retain parser-managed resolution. Authorization, consumption, conflict confirmation, expiry, cancellation and replacement follow the same edit flow.
+- **Change calendar** offers writable calendars other than the current calendar, plus Cancel. The picker uses a fresh token and five-minute expiry; new messages and cancellation dismiss it; restart without durable state also dismisses it. Destination selection consumes the token before writing and rechecks source/destination permissions. Once submitted, cancellation cannot undo an in-flight move; completion must not replace a newer request. Calendar-list failures dismiss the picker and leave the event unchanged. Google's native event move preserves dates, duration, all-day boundaries and recurrence without recreating the event. Fresh private reminder metadata, including sent markers, is restored if needed; a restoration failure explicitly reports that the event moved but reminder preservation failed. Other service failures consume the choice and ask the user to inspect their calendars before retrying. A successful move displays the destination calendar and renews the saved-event shortcuts with the returned event/calendar IDs. No additional conflict check is needed because the interval is unchanged.
 - For a recurring addition, buttons are labelled **Change series date/time**, **Change series calendar** and **Delete series**, and the reply says they affect the whole series. They use the returned series master directly; series edits check the proposed first 56 days of occurrences, as in the existing series flow.
 
 Example: `Add Drills Mon 8-10pm` → Added reply → Change date/time → `Tue 20:00-22:00` → updates the same event to Tuesday, or offers Apply anyway/Cancel on overlap. Delete this event instead removes only that saved event. No live integration verification is implied by mocked regression tests.
@@ -308,7 +321,7 @@ use the original request's reference datetime throughout the conversation.
 `add`/`create`/`put` request or recognized new independent-reminder request discards it and follows normal handling, including when the draft or edit prompt has expired. `/start`
 also clears it. An expired draft's next non-command reply asks the user to
 resend the event instead of treating the answer as a new event. Drafts are
-isolated by private chat and are lost on restart. Conflict handling and
+isolated by private chat and retained through restart until expiry when durable state is configured. Conflict handling and
 calendar permissions still apply once the event is complete. This flow covers
 event creation; uncertain edits also retain their target for a follow-up as described in the conversational context section. Standalone reminders retain their existing behavior.
 
@@ -345,7 +358,7 @@ reference datetime, unique choice token and a five-minute expiry:
   are specific to one warning and consumed before awaiting external calls,
   preventing repeated taps from submitting the same saved event twice.
   Expired, replaced or already-used buttons display an expiry/used message;
-  an old token cannot act on a newer event. Saved conflicts are lost on restart.
+  an old token cannot act on a newer event. Saved conflicts survive restart until original expiry when durable state is configured.
 
 `tests/test_event_conflicts.py` covers saved-event creation, repeated and stale
 buttons, changed-time conflict checks, cancellation, expiry, new commands,
@@ -379,7 +392,7 @@ separate confirmation after a direct match or candidate selection.
 
 Confirmation and undo buttons are private-chat, token- and expiry-bound,
 consumed before external writes, and invalidated by a later message,
-replacement request, or restart. Confirming a one-off event deletion offers an
+replacement request, or restart without durable state. Confirming a one-off event deletion offers an
 Undo button for five minutes. Undo recreates the event from its saved Google
 Calendar resource, preserving available event metadata and reminders; Google
 may assign it a new event ID. A recurring occurrence can be deleted only after
@@ -406,7 +419,7 @@ selection compatibility, and private-chat webhook authorization.
 6. After the user selects a candidate, ask for a separate confirmation.
    Explicit recurring-series requests identify the whole series in the
    confirmation. A typed or button confirmation is consumed before the
-   Calendar write; cancel, expiry, another message, replacement, or restart
+   Calendar write; cancel, expiry, another message, replacement, or restart without durable state
    prevents the deletion.
 7. After confirming a one-off event deletion, retain the Google event
    resource in process memory and offer Undo for five minutes. Undo reinserts
@@ -415,8 +428,7 @@ selection compatibility, and private-chat webhook authorization.
    twice.
 
 The undo snapshot is short-lived, per-chat in-memory state and is lost on
-restart. Undo covers one-off events only; it does not cover recurring events
-or series, calendar deletion, or reminder removal.
+restart. Event deletion Undo covers one-off events only; other supported ordinary edits and numbered future reminder removals are described in the Phase 2 contract.
 6. On next message, if pending state exists and message looks like a
    selection (digit or ordinal), resolve and delete; otherwise clear
    pending state and treat as a new message
@@ -451,7 +463,7 @@ Simple destination weekdays and clock ranges use the same local correction as ad
 - An independent reminder is not linked to an existing event and never creates a Google Calendar entry. The bot creates a disabled cron-job.org job covering the requested local minute and a five-minute recovery window. After creation it patches the secured callback body with the returned job ID and absolute due time, enabling the job in the same patch. If that patch fails, creation is rolled back by deleting the incomplete job. The job expires five minutes after its due time.
 - `reminders`, `/reminders`, and equivalent phrases combine unsent event-linked reminders from the next 30 days with active independent cron jobs, sorted chronologically. Output identifies `Independent reminder` or `Event reminder`; linked entries also show the event name and lead time. Long output is split below Telegram's message limit, and failure of one source does not suppress reminders retrieved from the other source.
 - The displayed reminder list is retained in memory for five minutes. `remove N`, `delete N`, or `cancel N` removes the selected reminder. Removing a standalone reminder deletes its cron-job.org job; removing an event-linked reminder removes only that reminder's metadata and preserves other reminders on the same event.
-- After listing reminders, `update 1 to 11.30am` (also `move`, `change`, or `edit`) changes an independent cron reminder's clock time on its existing local date, preserving its message and job ID. Past times, invalid numbers, unsupported date/time forms, and event-linked reminder edits are rejected without calendar writes. Numbered edits without an active list (including expiry or restart) ask the user to list reminders again and never fall through to event matching. Successful writes consume the list before submission; failed writes require a fresh list. Unrelated messages, `cancel`, and `/cancel` dismiss the list; another reminder listing replaces it.
+- After listing reminders, `update 1 to 11.30am` (also `move`, `change`, or `edit`) changes an independent cron reminder's clock time on its existing local date, preserving its message and job ID. Past times, invalid numbers, unsupported date/time forms, and event-linked reminder edits are rejected without calendar writes. Numbered edits without an active list (including expiry or restart without durable state) ask the user to list reminders again and never fall through to event matching. Successful writes consume the list before submission; failed writes require a fresh list. Unrelated messages, `cancel`, and `/cancel` dismiss the list; another reminder listing replaces it.
 - For an unqualified clock before the message delimiter—`at 11.55pm to book ... for 7 September`—the next occurrence of 11:55 PM is the due time and the later date remains message text. An explicit schedule date must occur before `to`, such as `at 11.55pm on 7 September to ...`.
 - The Calendar API's calendar list is used to show each accessible calendar's name and `backgroundColor` hex value. Users can create secondary calendars with either `create calendar School` or natural reversed wording such as `add School calendar` (including the common `calender` misspelling). Delete/remove supports both word orders and requires explicit confirmation within five minutes. The primary calendar and calendars the user does not own cannot be deleted. Lists, free-time checks, edits, deletes, and reminders span accessible calendars. A new event uses the default configured calendar unless its message explicitly names one; read-only calendars are never selected for insertion.
 - The scheduler checks reminder metadata every minute and sends the Telegram notification once.
@@ -459,20 +471,19 @@ Simple destination weekdays and clock ranges use the same local correction as ad
 - Before inserting an event, the app checks its exact requested interval for overlap across accessible calendars, including dates beyond 30 days. A conflict warning retains the event and offers Add anyway, Change time, and Cancel for five minutes. Recurring requests check a bounded 56-day horizon. The full textual `add anyway` request remains supported; those control words are removed before event-title parsing.
 - Private free-time requests read all visible calendars and never write events or reminders. Without a date, they search the next seven local calendar days, including today. `today`, `tomorrow`, a single named weekday, or an explicit date narrow the search to that local day. Invalid or conflicting dates prompt for clarification.
 - The default minimum gap is one hour. An optional duration, such as `when am I free Friday for 30 minutes?` or `find free time this week for 2 hours`, selects gaps at least that long. Use minutes or hours; the duration must be a whole number of minutes from 1 to 1440.
-- Results show at most eight chronological gaps clipped to each local calendar day (midnight to midnight). Overnight and multi-day events block every day they overlap; adjacent and overlapping events cannot invent gaps. A busy block ending exactly at midnight does not block the next day. The calendar read includes all result pages, and read failure does not produce availability.
+- Results show at most eight chronological gaps clipped to each local calendar day (midnight to midnight). Busy overnight and multi-day events block every day they overlap; Free events do not block availability; adjacent and overlapping events cannot invent gaps. A busy block ending exactly at midnight does not block the next day. The calendar read includes all result pages, and read failure does not produce availability.
 
 ## 9. Error Handling
 
-Independent-reminder scheduling uses a five-minute recovery window: schedule
+Independent-reminder direct callbacks use a five-minute attempt window: schedule
 the due minute and the following five minutes, deleting the job after delivery.
 New jobs remain disabled until their complete callback body (including the
 absolute `due_at`) is installed and they are enabled in the same update.
-The callback does not deliver before `due_at` or after the recovery deadline.
+A direct callback does not deliver before `due_at` or after its five-minute window; configured durable recovery may separately deliver eligible late occurrences.
 Cron field combinations can match extra times at hour/day boundaries; the
 absolute timestamp guard prevents those matches from delivering early.
 Reminder lists show the original due time, not the next recovery attempt.
-New jobs use the `SchedulingBot reminder v2:` title prefix to distinguish their
-expiry-based due-time encoding from legacy jobs.
+New one-time jobs use the `SchedulingBot reminder v3:` title prefix and a 24-hour expiry for bounded catch-up. Existing v2 jobs retain their five-minute expiry; with the durable delivery ledger, a sparse sweep may recover still-enabled, verifiable reminders up to 24 hours late. See the accuracy/recovery contract.
 
 Concurrent callbacks and repeated callbacks after a successful Telegram send
 are suppressed in the running process; failed sends can retry on the next
@@ -602,7 +613,7 @@ live media integrations have not been verified):
   into edit/delete/reminder command execution. Ordinary conflict checks and
   permissions apply after confirmation.
 - Previews are per private chat, in memory, consumed before routing, replaced
-  by new media or unrelated requests, and lost on restart. Corrections preserve
+  by new media or unrelated requests, and retained until original expiry across restart with durable state. Corrections preserve
   the event suggestion confirmation requirement. `cancel` or `/cancel` dismisses a preview without writes. Expired
   or absent `use media` requests ask for resubmission and cannot create events.
   New media dismisses previous conversation prompts to avoid attaching media
@@ -649,7 +660,7 @@ live media integrations have not been verified):
 ## 14. Current Operational Constraints
 
 - Upcoming event lists use a 7-day window; matching, reminder management, and event-linked reminder listings use 30-day windows. Add/edit conflicts query the requested interval; recurring changes check the first 56 days of occurrences.
-- Pending event choices (including saved-event shortcuts and their date/time-change prompts), event-deletion confirmations and one-off undo snapshots, event-creation drafts, conflict choices, calendar-deletion confirmations, and recently displayed reminder lists are held in memory for five minutes and are lost on a restart.
+- Pending event choices (including saved-event shortcuts and their date/time-change prompts), event-deletion confirmations and one-off undo snapshots, event-creation drafts, conflict choices, calendar-deletion confirmations, and recently displayed reminder lists expire after five minutes and survive restart when durable state is configured; in-flight work is not resumed.
 - Google API requests use an independent authorized HTTP transport per request because the underlying `httplib2` transport is not thread-safe. Dependency initialization is published atomically so a failed OAuth/client initialization cannot leave partial global state.
 - Independent reminder persistence depends on the cron-job.org REST API and its account quotas (normally 100 API requests per day). Without both `CRON_JOB_API_KEY` and `SERVICE_BASE_URL`, independent reminder creation is disabled while calendar features remain available.
 - Delivery depends on cron-job.org reaching the sleeping Render service; the first request after idle may be delayed.
@@ -660,7 +671,7 @@ live media integrations have not been verified):
   Codex settings. The repository must not run the API-key-backed PR Agent workflow.
 - Codex repository access and automatic code review are account settings outside
   this repository. Removing a workflow does not enable or verify those settings.
-- Review setup instructions belong in the README. This change does not alter the
+- Review setup instructions belong in the deployment guide. This change does not alter the
   bot's runtime Groq integration or require an OpenAI API key for the bot.
 
 ## 16. Post-merge Deployment Verification
@@ -690,7 +701,7 @@ Private chats retain a recent event and the last displayed event list separately
 for five minutes in memory. `make it 4pm`, `actually Sunday`, `remind me an hour
 before`, and `move the second one to Friday` act on the retained IDs, never an
 invented title match. Listing replaces the list context; multiple possible
-references require selection. Context is per private chat, expires on restart,
+references require selection. Context is per private chat, expires on restart without durable state,
 and clears with /start, /help, /cancel or deletion. Explicit named requests keep
 existing routing. Date-only contextual corrections preserve time and duration. References to a saved recurring-series master require explicit series wording; selecting a listed occurrence keeps occurrence scope.
 Read-only schedule/availability lookups may interrupt an incomplete event draft;
@@ -703,8 +714,7 @@ documents) are downloaded into bounded memory: 4 MiB for Telegram photos,
 10 MiB otherwise; voice notes are limited to two minutes and audio files to
 five minutes when duration is supplied. Groq transcribes audio; image extraction
 uses GROQ_VISION_MODEL (default qwen/qwen3.8-27b). The content and caption are untrusted data,
-not instructions. Extract one relevant event, or say none is evident. PDFs,
-video and other documents receive a supported-format hint. Media never writes
+not instructions. Extract one relevant event, or say none is evident. Selectable-text PDFs may be explicitly captioned batch or timetable (see Phase 3); videos and unsupported documents receive a supported-format hint. Media never writes
 an event immediately: incomplete suggestions ask for details, complete suggestions
 show title, date/time, location, calendar and recurrence for Add event/Cancel.
 Confirmation is private, token-bound, single-use and expires after five minutes;
@@ -843,7 +853,7 @@ scheduled workflow, not a message from the unavailable bot.
 
 ### Daily usability additions
 - Private `/today` displays events, free gaps (at least one hour), and upcoming reminders for the selected local day. Yesterday/Next day buttons are read-only, bound to the requesting private chat, and expire after five minutes; no partially unavailable source is presented as empty.
-- Received reminders offer Snooze 5/15/60 minutes and Done. Done acknowledges the delivered occurrence (does not cancel a recurring series); Snooze creates one independent reminder in the user's scheduler. Controls are single-use and expire after 24 hours or restart; if the scheduler cannot be reached, no success is claimed.
+- Received reminders offer Snooze 5/15/60 minutes and Done. Done acknowledges the delivered occurrence (does not cancel a recurring series); Snooze creates one independent reminder in the user's scheduler. Controls are single-use and expire after 24 hours or restart without durable state; if the scheduler cannot be reached, no success is claimed.
 - `remind me every Sunday at 8pm to check the roster` creates an independent weekly reminder. A permanent cron job stores its anchor time and weekly marker; each authenticated callback validates its anchor and only delivers within the due occurrence window. List, numbered time update (same weekday) and removal use the existing reminders list. Existing one-time jobs remain compatible. If a delivery window expires, the next week remains scheduled; a late occurrence is not sent silently. The service filters extra cross-boundary cron invocations.
 - Authorized group members may ask `when are we both free for two hours this weekend?`. Compute common free intervals across both configured calendars; show only time intervals. Never support this operation in private chat or an unauthorized group, nor return free intervals from incomplete data.
 
@@ -860,8 +870,7 @@ Explicit "/batch" text or a photo/document caption starting with "batch" opts
 into a batch preview of up to ten one-off events with exact dates and positive
 durations. Missing/ambiguous details, duplicate/overlapping rows, calendar
 conflicts, or unwritable calendars stop all writes. Confirmation is private,
-single-use, and expires after five minutes; cancellation, new input and restart
-invalidate the preview. Recheck all events and calendars before writes, and stop
+single-use, and expires after five minutes; cancellation, new input and restart without durable state invalidate the preview. Recheck all events and calendars before writes, and stop
 on first write failure; report known saved events and uncertain failed attempts.
 Read-only /suggest with an explicit duration returns up to three free slots
 for the specified day or within seven local calendar days, filtered by the
