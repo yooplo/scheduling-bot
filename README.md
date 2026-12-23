@@ -378,7 +378,7 @@ in-memory operation. No user events or third-party error details are exposed.
 For restart-safe duplicate protection and delivery history, optionally create
 a dedicated Supabase project, run `scripts/scheduler_ledger.sql` once in its
 SQL editor, then set `SCHEDULER_LEDGER_SUPABASE_URL` (the HTTPS Project URL) and
-`SCHEDULER_LEDGER_SUPABASE_KEY` (legacy server-side service_role API JWT, not anon key, never paste in chat) in Render; redeploy
+`SCHEDULER_LEDGER_SUPABASE_KEY` (server-only Supabase secret key (recommended) or legacy service_role JWT; not a publishable/anon key; never paste in chat) in Render; redeploy
 only after setting both. No credentials are needed in GitHub. Alternatively
 set `SCHEDULER_LEDGER_SQLITE` to a file on a genuinely persistent volume
 (not a free Render instance's ephemeral disk). Existing cron jobs continue

@@ -837,7 +837,7 @@ resent or marked delivered. Existing jobs and in-memory operation remain
 compatible when the ledger is not configured. Configured storage failures are
 fail-closed for writes and deliveries; service errors remain visible to cron.
 The ledger supports a deliberately provisioned persistent SQLite file or an
-external Supabase PostgREST RPC (free-tier compatible). Render's ephemeral
+external Supabase PostgREST RPC (free-tier compatible). Server-only opaque secret keys use the apikey header; legacy JWT service-role keys additionally use the Authorization header. Render's ephemeral
 filesystem is not durable. Automatic availability monitoring is an external
 scheduled workflow, not a message from the unavailable bot.
 

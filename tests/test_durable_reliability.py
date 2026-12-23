@@ -8,7 +8,7 @@ import pytest
 
 import app.main as main
 from app.models import ReminderSpec, ScheduledReminder
-from app.reliability import SQLiteLedger, ledger_key
+from app.reliability import SQLiteLedger, SupabaseLedger, ledger_key
 
 
 def test_durable_claim_persists_and_is_private(tmp_path):
@@ -155,3 +155,22 @@ async def test_weekly_reminder_durable_ledger_uses_occurrence_and_preserves_snoo
     finally:
         main.reminder_delivery_history.pop(key, None)
         main.delivered_standalone_reminders.pop(key, None)
+
+@pytest.mark.parametrize("key,expected_auth", [
+    ("sb_secret_test_placeholder", None),
+    ("legacy-test-jwt", "Bearer legacy-test-jwt"),
+])
+def test_supabase_ledger_sends_compatible_server_credentials(monkeypatch, key, expected_auth):
+    client = Mock()
+    client.post.return_value = httpx.Response(200, json=True, request=httpx.Request("POST", "https://db.example.test"))
+    context = Mock()
+    context.__enter__ = Mock(return_value=client)
+    context.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr("app.reliability.httpx.Client", Mock(return_value=context))
+    ledger = SupabaseLedger("https://db.example.test", key)
+    assert ledger.call("claim", "hashed", "7", "event") is True
+    url = client.post.call_args.args[0]
+    headers = client.post.call_args.kwargs["headers"]
+    assert url == "https://db.example.test/rest/v1/rpc/scheduler_ledger"
+    assert headers["apikey"] == key
+    assert headers.get("Authorization") == expected_auth

@@ -53,7 +53,10 @@ class SupabaseLedger:
         if not url.startswith("https://") or not key:
             raise ValueError("Ledger needs HTTPS and a service credential")
         self.url = url.rstrip("/") + "/rest/v1/rpc/scheduler_ledger"
-        self.headers = {"apikey": key, "Authorization": "Bearer " + key}
+        self.headers = {"apikey": key}
+        # Opaque secret keys are API credentials, not user JWTs.
+        if not key.startswith("sb_secret_"):
+            self.headers["Authorization"] = "Bearer " + key
 
     def call(self, op, key="", owner="", kind="", state="", ttl=86400):
         with httpx.Client(timeout=8) as client:
