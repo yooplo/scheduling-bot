@@ -14,9 +14,9 @@ language or simple buttons. Built for a private one- or two-person setup.
 | You want to… | Send this in Telegram |
 |---|---|
 | Open the dashboard | `/menu` |
-| See your day or week | `/today` or `/week` |
+| See your day or week | whats my plans for tomorrow? or `/week` |
 | Add an appointment | Dentist tomorrow 2–3pm |
-| Find a free slot | `/suggest 90 minutes tomorrow` |
+| Find a free slot | am I free at 4pm tomorrow? |
 | Set a reminder | Remind me to pay the bill tomorrow at 9am |
 | See reminders or tasks | `/reminders` or `/tasks` |
 | Change preferences | `/settings` |

@@ -9,6 +9,7 @@ in-memory-only or five-minute-only assumptions where stated:
 - [Durable private state](phase1-persistent-state.md)
 - [Telegram interface and preferences](phase2-ux-settings.md)
 - [Personal assistant, tasks and import](phase3-personal-assistant.md)
+- [Natural-language intent routing](natural-language-routing.md)
 
 [User guide](../docs/user-guide.md) · [Deployment and operations](../docs/deployment.md)
 

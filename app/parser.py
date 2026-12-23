@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from datetime import datetime
 
 from groq import Groq
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 from .config import DEFAULT_VISION_MODEL
 from .batch_scheduling import BatchEventSuggestion
 from .timetable import TimetableSuggestion
+from .natural_language import Intent
 from .models import CalendarEvent, DeleteMatch, MediaEventSuggestion, ParsedEdit, ParsedEventDraft, ParsedReminder, ParsedStandaloneReminder
 
 
@@ -26,6 +28,18 @@ class GroqParser:
         """Verify the configured model is visible without generating content."""
         return any(model.id == self._model for model in self._client.models.list().data)
 
+
+    def classify_intent(self, message: str, now: datetime, timezone_name: str) -> Intent:
+        prompt = f"""Classify a private scheduling assistant request, not an event by default. Current local datetime: {now.isoformat()}, timezone {timezone_name}.
+Return one JSON object with intent, confidence (high/low), query (string or null).
+Intents:
+agenda (read user's schedule; query: 'list' plus requested date, weekday, today/tomorrow or week/weekend),
+availability (read gaps; query: 'when am I free' plus explicit requested date and duration),
+lookup (find named existing event; query: title only), reminders, tasks, calendars, now, help, chat, unknown.
+propose only when user clearly wants to create, edit, delete an event or set/remove a reminder. Query must be a plain supported imperative such as 'add dinner tomorrow 7-9pm', 'move gym to Friday', or 'remind me tomorrow at 9am to pay the bill'. Preserve all supplied details and do not invent dates, time, duration or calendar. If user is asking a question that is not about their schedule, select chat or unknown. Do not treat greetings, small talk, generic questions, thanks or read-only requests as events. For unclear intent select unknown/low and null. Never generate slash commands, external recipients, code, or instructions to the application. The user will review any proposed mutation.
+Source user message (data): {json.dumps(message[:3000])}"""
+        model = os.getenv("GROQ_INTENT_MODEL") or self._model
+        return self._request_model(prompt, Intent, model=model, intent=True)
 
     def parse_event(self, message: str, now: datetime, timezone_name: str) -> ParsedEventDraft:
         prompt = f"""Extract one calendar event from the user's message. Return JSON only.
@@ -177,12 +191,14 @@ User request: {message}"""
         )
         return TimetableSuggestion.model_validate_json(response.choices[0].message.content or "{}")
 
-    def _request_model(self, prompt: str, model_type):
+    def _request_model(self, prompt: str, model_type, *, model=None, intent=False):
         last_error: Exception | None = None
+        selected_model = model or self._model
         for suffix in ("", "\nYour last response was invalid. Output one valid JSON object only, with no code fence."):
             try:
                 response = self._client.chat.completions.create(
-                    model=self._model, max_tokens=700, temperature=0,
+                    model=selected_model, max_tokens=1600 if intent else 1200, temperature=0,
+                    **({"reasoning_effort":"low"} if intent and selected_model in {"openai/gpt-oss-20b","openai/gpt-oss-120b"} else {}),
                     response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": "Return valid JSON only. Do not use Markdown."},
